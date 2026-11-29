@@ -389,6 +389,77 @@ private fn version_word(src: str): str {
 }
 
 /**
+ * True when `jog version` looks like the Zig tip (supports --object / emit-object).
+ */
+fn supports_object(jog: str): bool with (a: mem.Allocator) {
+    var args: list.List<str>
+    defer args.free()
+    args.push(jog)
+    args.push("version")
+    var (out, err) = proc.run(args.items())
+    defer proc.free_output(out)
+    if err != null {
+        return false
+    }
+    val ver_text: str = out.stdout
+    val (_, v2) = ver_text.index_of("-v2")
+    if v2 {
+        return true
+    }
+    val (_, zig) = ver_text.index_of("(zig")
+    return zig
+}
+
+/**
+ * JOG-246: when the compiler is v2, run `jog emit-object` into
+ * obj/<os>-x64>/<module>.a (+ .symbols). Soft-skips when the library has
+ * no @export slice (emit-object exits non-zero and writes nothing).
+ * Hand-placed obj/ trees are left alone on skip.
+ * @return false only when emit-object fails after writing a partial archive
+ */
+fn emit_library_object(jog: str, root_dir: str, module_name: str): bool with (a: mem.Allocator) {
+    if !supports_object(jog) {
+        return true
+    }
+    val key = object_target_key()
+    val obj_root = fs.join(root_dir, "obj")
+    val out_dir = fs.join(obj_root, key)
+    fs.free_str(key)
+    _ = fs.mkdir(obj_root)
+    _ = fs.mkdir(out_dir)
+    var b = strbuilder.empty()
+    b.append(module_name)
+    b.append(".a")
+    val file = fs.copy_str(b.str())
+    b.free()
+    val out_path = fs.join(out_dir, file)
+    fs.free_str(file)
+    fs.free_str(obj_root)
+    fs.free_str(out_dir)
+    var argv: list.List<str>
+    argv.push(jog)
+    argv.push("emit-object")
+    argv.push(root_dir)
+    argv.push("-o")
+    argv.push(out_path)
+    val code = run_jog(argv.slice_view())
+    argv.free()
+    if code == 0 {
+        fs.free_str(out_path)
+        return true
+    }
+    // Soft skip: no @export / unsupported library shape.
+    if !fs.exists(out_path) {
+        fs.free_str(out_path)
+        return true
+    }
+    io.eprint("jog-build pack: emit-object failed for ")
+    io.eprintln(out_path)
+    fs.free_str(out_path)
+    return false
+}
+
+/**
  * Run `jog version` and parse MAJOR.MINOR.PATCH.
  * @param jog compiler path from find
  * @context a allocator for the version strings
