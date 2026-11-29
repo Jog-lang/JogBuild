@@ -34,11 +34,17 @@ struct Require {
 struct Link {
     lib: str
     target: str
+    config: str
+    sel_line: i64
+    sel_col: i64
 }
 
 struct Libdir {
     path: str
     target: str
+    config: str
+    sel_line: i64
+    sel_col: i64
 }
 
 struct Manifest {
@@ -60,6 +66,8 @@ struct Manifest {
     libdirs: list.List<Libdir>
     has_targets: bool
     targets: list.List<str>
+    has_configs: bool
+    configs: list.List<str>
 }
 
 struct ParseError {
@@ -78,6 +86,7 @@ private struct Scan {
     saw_kind: bool
     saw_jog: bool
     saw_targets: bool
+    saw_configs: bool
     any_export: bool
     export_line: i64
     export_col: i64
@@ -437,6 +446,7 @@ fn free(m: *Manifest) with (a: mem.Allocator) {
         var link = m.links.get(i)
         fs.free_str(link.lib)
         fs.free_str(link.target)
+        fs.free_str(link.config)
         i = i + 1
     }
     m.links.free()
@@ -445,6 +455,7 @@ fn free(m: *Manifest) with (a: mem.Allocator) {
         var d = m.libdirs.get(i)
         fs.free_str(d.path)
         fs.free_str(d.target)
+        fs.free_str(d.config)
         i = i + 1
     }
     m.libdirs.free()
@@ -454,6 +465,12 @@ fn free(m: *Manifest) with (a: mem.Allocator) {
         i = i + 1
     }
     m.targets.free()
+    i = 0
+    for i < m.configs.len {
+        fs.free_str(m.configs.get(i))
+        i = i + 1
+    }
+    m.configs.free()
 }
 
 private fn with_word(before: str, word: str, after: str): str with (a: mem.Allocator) {
@@ -516,7 +533,7 @@ private fn name_eq(words: list.List<Word>, i: usize, literal: str): bool {
 }
 
 private fn reserved_base(word: str): bool {
-    if word == "source" || word == "replace" || word == "config" {
+    if word == "source" || word == "replace" {
         return true
     }
     if word == "include" || word == "exclude" || word == "provides" || word == "needs" {
@@ -532,7 +549,14 @@ private fn known_base(word: str): bool {
     if word == "require" || word == "export" || word == "link" || word == "libdir" {
         return true
     }
+    if word == "config" || word == "targets" {
+        return true
+    }
     return false
+}
+
+private fn known_link_os(name: str): bool {
+    return name == "windows" || name == "linux" || name == "macos" || name == "emscripten"
 }
 
 private fn base_before_dot(word: str): str {
@@ -644,11 +668,17 @@ private fn apply_module(m: *Manifest, words: list.List<Word>, line_no: i64, st: 
 private fn apply_link(m: *Manifest, words: list.List<Word>, line_no: i64, err: *ParseError): bool with (a: mem.Allocator) {
     val first = words.get(0)
     var target: str = ""
+    var config: str = ""
     if first.text != "link" {
         val tcol = first.col + 5
-        target = text.slice(first.text, 5, first.text.len)
-        if target != "windows" && target != "linux" && target != "macos" && target != "emscripten" {
-            return fail(err, line_no, tcol, with_word("jog.mod: unknown target '", target, "'; expected windows, linux, macos, or emscripten"))
+        val sel = text.slice(first.text, 5, first.text.len)
+        if known_link_os(sel) {
+            target = sel
+        } else if is_ident(sel) {
+            // Config selector; validated against the config line after parse.
+            config = sel
+        } else {
+            return fail(err, line_no, tcol, with_word("jog.mod: unknown target '", sel, "'; expected windows, linux, macos, or emscripten"))
         }
     }
     if !one_word(words, "jog.mod: missing library name", "jog.mod: extra tokens after the library name", err, line_no) {
@@ -657,6 +687,9 @@ private fn apply_link(m: *Manifest, words: list.List<Word>, line_no: i64, err: *
     var link: Link
     link.lib = fs.copy_str(words.get(1).text)
     link.target = fs.copy_str(target)
+    link.config = fs.copy_str(config)
+    link.sel_line = line_no
+    link.sel_col = first.col + 5
     m.links.push(link)
     return true
 }
@@ -664,11 +697,16 @@ private fn apply_link(m: *Manifest, words: list.List<Word>, line_no: i64, err: *
 private fn apply_libdir(m: *Manifest, words: list.List<Word>, line_no: i64, err: *ParseError): bool with (a: mem.Allocator) {
     val first = words.get(0)
     var target: str = ""
+    var config: str = ""
+    var sel_col = first.col + 7
     if first.text != "libdir" {
-        val tcol = first.col + 7
-        target = text.slice(first.text, 7, first.text.len)
-        if target != "windows" && target != "linux" && target != "macos" && target != "emscripten" {
-            return fail(err, line_no, tcol, with_word("jog.mod: unknown target '", target, "'; expected windows, linux, macos, or emscripten"))
+        val sel = text.slice(first.text, 7, first.text.len)
+        if known_link_os(sel) {
+            target = sel
+        } else if is_ident(sel) {
+            config = sel
+        } else {
+            return fail(err, line_no, sel_col, with_word("jog.mod: unknown target '", sel, "'; expected windows, linux, macos, or emscripten"))
         }
     }
     if !one_word(words, "jog.mod: missing library search path", "jog.mod: extra tokens after the library search path", err, line_no) {
@@ -677,6 +715,9 @@ private fn apply_libdir(m: *Manifest, words: list.List<Word>, line_no: i64, err:
     var d: Libdir
     d.path = fs.copy_str(words.get(1).text)
     d.target = fs.copy_str(target)
+    d.config = fs.copy_str(config)
+    d.sel_line = line_no
+    d.sel_col = sel_col
     m.libdirs.push(d)
     return true
 }
@@ -718,6 +759,89 @@ private fn apply_targets(m: *Manifest, words: list.List<Word>, line_no: i64, st:
     }
     m.has_targets = true
     st.saw_targets = true
+    return true
+}
+
+private fn dup_config(m: *Manifest, name: str): bool {
+    var i: usize = 0
+    for i < m.configs.len {
+        if m.configs.get(i) == name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Build configurations: config debug release. Selectors use the same
+// <directive>.<name> shape as link.windows (notes/Packages.md).
+private fn apply_config(m: *Manifest, words: list.List<Word>, line_no: i64, st: *Scan, err: *ParseError): bool with (a: mem.Allocator) {
+    if st.saw_configs {
+        return fail(err, line_no, words.get(0).col, "jog.mod: duplicate config declaration")
+    }
+    if words.len < 2 {
+        return fail(err, line_no, words.get(0).col, "jog.mod: missing config name")
+    }
+    var i: usize = 1
+    for i < words.len {
+        val w = words.get(i)
+        if !is_ident(w.text) {
+            return fail(err, line_no, w.col, with_word("jog.mod: config name '", w.text, "' is not an identifier"))
+        }
+        if known_link_os(w.text) {
+            return fail(err, line_no, w.col, with_word("jog.mod: config name '", w.text, "' collides with a link/libdir OS target"))
+        }
+        if dup_config(m, w.text) {
+            return fail(err, line_no, w.col, with_word("jog.mod: config '", w.text, "' is listed twice"))
+        }
+        m.configs.push(fs.copy_str(w.text))
+        i = i + 1
+    }
+    m.has_configs = true
+    st.saw_configs = true
+    return true
+}
+
+private fn config_named(m: Manifest, name: str): bool {
+    var i: usize = 0
+    for i < m.configs.len {
+        if m.configs.get(i) == name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Non-OS selectors on link/libdir must name a declared config. Without a
+// config line they stay "unknown target", matching the old reserved shape.
+private fn check_config_selectors(m: Manifest, err: *ParseError): bool with (a: mem.Allocator) {
+    var i: usize = 0
+    for i < m.links.len {
+        val link = m.links.get(i)
+        if link.config.len > 0 {
+            if !m.has_configs {
+                return fail(err, link.sel_line, link.sel_col, with_word("jog.mod: unknown target '", link.config, "'; expected windows, linux, macos, or emscripten"))
+            }
+            if !config_named(m, link.config) {
+                return fail(err, link.sel_line, link.sel_col, with_word("jog.mod: unknown config '", link.config, "'"))
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < m.libdirs.len {
+        val d = m.libdirs.get(i)
+        if d.config.len > 0 {
+            if !m.has_configs {
+                return fail(err, d.sel_line, d.sel_col, with_word("jog.mod: unknown target '", d.config, "'; expected windows, linux, macos, or emscripten"))
+            }
+            if !config_named(m, d.config) {
+                return fail(err, d.sel_line, d.sel_col, with_word("jog.mod: unknown config '", d.config, "'"))
+            }
+        }
+        i = i + 1
+    }
     return true
 }
 
@@ -882,6 +1006,9 @@ private fn apply(m: *Manifest, words: list.List<Word>, line_no: i64, st: *Scan, 
     if first == "targets" {
         return apply_targets(m, words, line_no, st, err)
     }
+    if first == "config" {
+        return apply_config(m, words, line_no, st, err)
+    }
     if first == "version" {
         return apply_version(m, words, line_no, st, err)
     }
@@ -948,6 +1075,11 @@ fn parse(src: str): (Manifest, ParseError, bool) with (a: mem.Allocator) {
         free(&m)
         var blank: Manifest
         return blank, err_simple(st.export_line, st.export_col, "jog.mod: only a library can export packages; add 'kind library'"), false
+    }
+    if !check_config_selectors(m, &err) {
+        free(&m)
+        var blank: Manifest
+        return blank, err, false
     }
     if !m.has_version {
         m.version = zero_version()
@@ -1048,9 +1180,59 @@ fn free_libdirs(dirs: *list.List<Libdir>) with (a: mem.Allocator) {
         var d = dirs.get(i)
         fs.free_str(d.path)
         fs.free_str(d.target)
+        fs.free_str(d.config)
         i = i + 1
     }
     dirs.free()
+}
+
+/**
+ * True when this libdir applies for the host OS / build target and the
+ * selected build configuration (empty selected means only unconfigured lines).
+ */
+fn libdir_matches(d: Libdir, host_os: str, build_target: str, selected_config: str): bool {
+    if d.config.len > 0 {
+        if selected_config.len == 0 || d.config != selected_config {
+            return false
+        }
+    }
+    if d.target.len == 0 {
+        if build_target == "wasm32" {
+            return false
+        }
+        return true
+    }
+    if build_target == "wasm32-emscripten" {
+        return d.target == "emscripten"
+    }
+    if build_target == "wasm32" {
+        return false
+    }
+    return d.target == host_os
+}
+
+/**
+ * True when this link line applies for the host OS / build target and config.
+ */
+fn link_matches(link: Link, host_os: str, build_target: str, selected_config: str): bool {
+    if link.config.len > 0 {
+        if selected_config.len == 0 || link.config != selected_config {
+            return false
+        }
+    }
+    if link.target.len == 0 {
+        if build_target == "wasm32" {
+            return false
+        }
+        return true
+    }
+    if build_target == "wasm32-emscripten" {
+        return link.target == "emscripten"
+    }
+    if build_target == "wasm32" {
+        return false
+    }
+    return link.target == host_os
 }
 
 fn format(m: Manifest): str with (a: mem.Allocator) {
@@ -1109,6 +1291,9 @@ fn format(m: Manifest): str with (a: mem.Allocator) {
         if link.target.len > 0 {
             b.append(".")
             b.append(link.target)
+        } else if link.config.len > 0 {
+            b.append(".")
+            b.append(link.config)
         }
         b.append(" ")
         b.append(link.lib)
@@ -1122,6 +1307,9 @@ fn format(m: Manifest): str with (a: mem.Allocator) {
         if d.target.len > 0 {
             b.append(".")
             b.append(d.target)
+        } else if d.config.len > 0 {
+            b.append(".")
+            b.append(d.config)
         }
         b.append(" ")
         b.append(d.path)
@@ -1134,6 +1322,16 @@ fn format(m: Manifest): str with (a: mem.Allocator) {
         for i < m.targets.len {
             b.append(" ")
             b.append(m.targets.get(i))
+            i = i + 1
+        }
+        b.append("\n")
+    }
+    if m.has_configs {
+        b.append("config")
+        i = 0
+        for i < m.configs.len {
+            b.append(" ")
+            b.append(m.configs.get(i))
             i = i + 1
         }
         b.append("\n")

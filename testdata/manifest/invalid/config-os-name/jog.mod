@@ -1,0 +1,2 @@
+module demo
+config windows

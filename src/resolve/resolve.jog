@@ -744,6 +744,9 @@ private fn copy_libdir(d: manifest.Libdir): manifest.Libdir with (a: mem.Allocat
     var out: manifest.Libdir
     out.path = fs.copy_str(d.path)
     out.target = fs.copy_str(d.target)
+    out.config = fs.copy_str(d.config)
+    out.sel_line = d.sel_line
+    out.sel_col = d.sel_col
     return out
 }
 
@@ -870,6 +873,7 @@ fn free(g: *Graph) with (a: mem.Allocator) {
             var d = n.libdirs.get(k)
             fs.free_str(d.path)
             fs.free_str(d.target)
+            fs.free_str(d.config)
             k = k + 1
         }
         n.libdirs.free()

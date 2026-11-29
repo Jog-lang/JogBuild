@@ -115,28 +115,11 @@ fn module_flags(g: resolve.Graph, include_test: bool): list.List<str> with (a: m
     return flags
 }
 
-private fn libdir_applies(target: str, host_os: str, build_target: str): bool {
-    if target.len == 0 {
-        // Untargeted libdir applies on native and emscripten, not freestanding wasm32.
-        if build_target == "wasm32" {
-            return false
-        }
-        return true
-    }
-    if build_target == "wasm32-emscripten" {
-        return target == "emscripten"
-    }
-    if build_target == "wasm32" {
-        return false
-    }
-    return target == host_os
-}
-
-private fn push_libdirs(flags: *list.List<str>, dirs: list.List<manifest.Libdir>, base_dir: str, host_os: str, build_target: str) with (a: mem.Allocator) {
+private fn push_libdirs(flags: *list.List<str>, dirs: list.List<manifest.Libdir>, base_dir: str, host_os: str, build_target: str, selected_config: str) with (a: mem.Allocator) {
     var i: usize = 0
     for i < dirs.len {
         val d = dirs.get(i)
-        if libdir_applies(d.target, host_os, build_target) {
+        if manifest.libdir_matches(d, host_os, build_target, selected_config) {
             flags.push("--libdir")
             flags.push(resolve.absolute(base_dir, d.path))
         }
@@ -153,6 +136,7 @@ private fn split_env_libdirs(src: str): list.List<str> with (a: mem.Allocator) {
  * include_test), optional jog.local.mod next to the root, JOG_LIBDIRS,
  * then CLI --libdir values. Relative paths are resolved against the
  * owning module directory (or left as given for CLI/env absolutes).
+ * selected_config is the --config name, or empty for only unconfigured lines.
  */
 // Directory containing path, as a view into path. Empty when path has no slash.
 private fn parent_path(path: str): str {
@@ -275,10 +259,10 @@ fn object_flags(g: resolve.Graph, include_test: bool): list.List<str> with (a: m
     return flags
 }
 
-fn libdir_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str): list.List<str> with (a: mem.Allocator) {
+fn libdir_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str, selected_config: str): list.List<str> with (a: mem.Allocator) {
     var flags: list.List<str>
     val host_os = host.os_name()
-    push_libdirs(&flags, g.root.libdirs, g.root_dir, host_os, build_target)
+    push_libdirs(&flags, g.root.libdirs, g.root_dir, host_os, build_target, selected_config)
     var i: usize = 0
     for i < g.nodes.len {
         val n = g.nodes.get(i)
@@ -286,7 +270,7 @@ fn libdir_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_tar
             i = i + 1
             continue
         }
-        push_libdirs(&flags, n.libdirs, n.dir, host_os, build_target)
+        push_libdirs(&flags, n.libdirs, n.dir, host_os, build_target, selected_config)
         i = i + 1
     }
     val local_path = fs.join(g.root_dir, "jog.local.mod")
@@ -296,7 +280,7 @@ fn libdir_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_tar
         var (dirs, err, ok) = manifest.parse_local_overlay(body)
         a.free(local_data)
         if ok {
-            push_libdirs(&flags, dirs, g.root_dir, host_os, build_target)
+            push_libdirs(&flags, dirs, g.root_dir, host_os, build_target, selected_config)
             manifest.free_libdirs(&dirs)
         } else {
             var b = strbuilder.empty()

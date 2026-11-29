@@ -32,6 +32,7 @@ struct Flags {
     release_fast: bool
     keep_c: bool
     target: str
+    config: str
     output: str
     all: bool
     lib: bool
@@ -57,16 +58,16 @@ fn usage(to_err: bool) {
     say(to_err, "")
     say(to_err, "commands:")
     say(to_err, "  jog-build init [--lib] [name]                    write jog.mod, a root file, and .gitignore")
-    say(to_err, "  jog-build build [--release | --release-fast] [--keep-c] [--target wasm32|wasm32-emscripten] [-o file] [--libdir dir]...")
+    say(to_err, "  jog-build build [--release | --release-fast] [--keep-c] [--target wasm32|wasm32-emscripten] [--config name] [-o file] [--libdir dir]...")
     say(to_err, "                                                   resolve, write jog.lock, and run jog build")
-    say(to_err, "  jog-build run [--target wasm32|wasm32-emscripten] [--libdir dir]... [-- args...]")
+    say(to_err, "  jog-build run [--target wasm32|wasm32-emscripten] [--config name] [--libdir dir]... [-- args...]")
     say(to_err, "                                                   resolve, write jog.lock, and run jog run")
-    say(to_err, "  jog-build test [--all] [--libdir dir]...         resolve with require.test, write jog.lock, run jog test")
+    say(to_err, "  jog-build test [--all] [--config name] [--libdir dir]...  resolve with require.test, write jog.lock, run jog test")
     say(to_err, "                                                   --all is accepted and ignored (root already loads all tests)")
     say(to_err, "  jog-build pack [-o file]                         write out/<name>-<version>.jogz (library only)")
     say(to_err, "  jog-build publish [--index dir] [--file archive.jogz] [-o file]")
     say(to_err, "                                                   pack (unless --file) and write into a package index")
-    say(to_err, "  jog-build deps [--flags] [--test]                resolve, write jog.lock, and list the modules")
+    say(to_err, "  jog-build deps [--flags] [--test] [--config name] resolve, write jog.lock, and list the modules")
     say(to_err, "  jog-build deps --flags                           print only production --module arguments for jog")
     say(to_err, "  jog-build deps --flags --test                    include require.test --module mappings")
     say(to_err, "  jog-build help                                   show this message")
@@ -74,6 +75,7 @@ fn usage(to_err: bool) {
     say(to_err, "The compiler is $JOG when it is set, and jog on PATH otherwise.")
     say(to_err, "C library search paths: jog.mod libdir, gitignored jog.local.mod, --libdir, and JOG_LIBDIRS.")
     say(to_err, "Package index: --index or JOG_INDEX (local directory; see design/Packages.md).")
+    say(to_err, "Build configurations: jog.mod config debug release, then link.<config> / libdir.<config>; select with --config.")
 }
 
 private fn not_yet(command: str): i32 {
@@ -308,6 +310,30 @@ private fn apply_long(command: str, f: *Flags, arg: str, args: []str, i: usize):
         f.target = value
         return true, next
     }
+    if arg == "--config" || arg.starts_with("--config=") {
+        if command != "build" && command != "run" && command != "test" && command != "deps" {
+            return false, 0
+        }
+        if f.config.len != 0 {
+            return false, 0
+        }
+        var value: str = ""
+        var next = i + 1
+        if arg.starts_with("--config=") {
+            value = text.slice(arg, 9, arg.len)
+        } else {
+            if i + 1 >= args.len {
+                return false, 0
+            }
+            value = args[i + 1]
+            next = i + 2
+        }
+        if value.len == 0 || !manifest.is_ident(value) {
+            return false, 0
+        }
+        f.config = value
+        return true, next
+    }
     return false, 0
 }
 
@@ -528,9 +554,30 @@ private fn jog_supports_object(jog: str): bool with (a: mem.Allocator) {
     return zig
 }
 
-private fn jog_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str): list.List<str> with (a: mem.Allocator) {
+private fn config_ok(g: resolve.Graph, selected: str): bool {
+    if selected.len == 0 {
+        return true
+    }
+    if !g.root.has_configs {
+        io.eprintln("jog-build: --config needs a config line in jog.mod")
+        return false
+    }
+    var i: usize = 0
+    for i < g.root.configs.len {
+        if g.root.configs.get(i) == selected {
+            return true
+        }
+        i = i + 1
+    }
+    io.eprint("jog-build: unknown config '")
+    io.eprint(selected)
+    io.eprintln("'")
+    return false
+}
+
+private fn jog_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str, selected_config: str): list.List<str> with (a: mem.Allocator) {
     var mods = compiler.module_flags(g, include_test)
-    var libs = compiler.libdir_flags(g, include_test, cli_dirs, build_target)
+    var libs = compiler.libdir_flags(g, include_test, cli_dirs, build_target, selected_config)
     var i: usize = 0
     for i < libs.len {
         mods.push(libs.get(i))
@@ -543,8 +590,8 @@ private fn jog_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, buil
 // Like jog_flags, and when the compiler is v2, also append --object for
 // matching obj/<os>-x64>/ archives in the graph (JOG-237). Seed ignores
 // this path so pack/check against 0.0.1 stays green.
-private fn jog_flags_with_objects(jog: str, g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str): list.List<str> with (a: mem.Allocator) {
-    var mods = jog_flags(g, include_test, cli_dirs, build_target)
+private fn jog_flags_with_objects(jog: str, g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str, selected_config: str): list.List<str> with (a: mem.Allocator) {
+    var mods = jog_flags(g, include_test, cli_dirs, build_target, selected_config)
     if !jog_supports_object(jog) {
         return mods
     }
@@ -563,10 +610,13 @@ private fn build_in(f: Flags): i32 with (a: mem.Allocator) {
     if ok != null {
         return 1
     }
+    if !config_ok(loaded.graph, f.config) {
+        return 1
+    }
     if !write_lock(loaded.root, loaded.graph) {
         return 1
     }
-    var mods = jog_flags_with_objects(loaded.jog, loaded.graph, false, f.libdirs.slice_view(), f.target)
+    var mods = jog_flags_with_objects(loaded.jog, loaded.graph, false, f.libdirs.slice_view(), f.target, f.config)
     var extra: list.List<str>
     var sub = "build"
     if loaded.graph.root.library {
@@ -610,10 +660,13 @@ private fn run_in(f: Flags, args: []str): i32 with (a: mem.Allocator) {
     if ok != null {
         return 1
     }
+    if !config_ok(loaded.graph, f.config) {
+        return 1
+    }
     if !write_lock(loaded.root, loaded.graph) {
         return 1
     }
-    var mods = jog_flags_with_objects(loaded.jog, loaded.graph, false, f.libdirs.slice_view(), f.target)
+    var mods = jog_flags_with_objects(loaded.jog, loaded.graph, false, f.libdirs.slice_view(), f.target, f.config)
     // Fallback when rpath is missing: prepend libdirs to the loader env
     // for jog and the program it execs.
     var loader_dirs: list.List<str>
@@ -662,10 +715,13 @@ private fn test_in(f: Flags): i32 with (a: mem.Allocator) {
     if !write_lock(loaded.root, loaded.graph) {
         return 1
     }
+    if !config_ok(loaded.graph, f.config) {
+        return 1
+    }
     // --all is accepted for compatibility with jog test --all and is
     // otherwise a no-op: the absolute root already loads every root
     // *.test.jog. proc.run has no working directory.
-    var mods = jog_flags(loaded.graph, true, f.libdirs.slice_view(), "")
+    var mods = jog_flags(loaded.graph, true, f.libdirs.slice_view(), "", f.config)
     var extra: list.List<str>
     var argv = compiler.command(loaded.jog, "test", loaded.root, mods.slice_view(), extra.slice_view())
     return compiler.run_jog(argv.slice_view())
@@ -701,7 +757,7 @@ private fn pack_in(f: Flags): i32 with (a: mem.Allocator) {
         io.eprintln("' has no version")
         return 1
     }
-    var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), "")
+    var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), "", "")
     var extra: list.List<str>
     var argv = compiler.command(loaded.jog, "check", loaded.root, mods.slice_view(), extra.slice_view())
     val code = compiler.run_jog(argv.slice_view())
@@ -768,7 +824,7 @@ private fn publish_in(f: Flags): i32 with (a: mem.Allocator) {
             io.eprintln("' has no version")
             return 1
         }
-        var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), "")
+        var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), "", "")
         var extra: list.List<str>
         var argv = compiler.command(loaded.jog, "check", loaded.root, mods.slice_view(), extra.slice_view())
         val code = compiler.run_jog(argv.slice_view())
@@ -811,6 +867,9 @@ fn cmd_publish(f: Flags): i32 with (a: mem.Allocator) {
 private fn deps_in(f: Flags): i32 with (a: mem.Allocator) {
     var (loaded, ok) = load()
     if ok != null {
+        return 1
+    }
+    if !config_ok(loaded.graph, f.config) {
         return 1
     }
     if !write_lock(loaded.root, loaded.graph) {

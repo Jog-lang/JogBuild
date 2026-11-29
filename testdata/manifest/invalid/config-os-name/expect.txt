@@ -1,0 +1,1 @@
+jog.mod:2:8: error: jog.mod: config name 'windows' collides with a link/libdir OS target
