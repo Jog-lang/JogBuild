@@ -26,6 +26,8 @@ struct Entry {
     source: str
     location: str
     hash: str
+    // Remote lines only: SHA-256 of the .jogz bytes (notes/Packages.md).
+    archive_hash: str
     is_test: bool
 }
 
@@ -101,6 +103,7 @@ fn free_entries(xs: *list.List<Entry>) with (a: mem.Allocator) {
         fs.free_str(e.source)
         fs.free_str(e.location)
         fs.free_str(e.hash)
+        fs.free_str(e.archive_hash)
         i = i + 1
     }
     xs.free()
@@ -126,6 +129,11 @@ fn entries(g: resolve.Graph): list.List<Entry> with (a: mem.Allocator) {
             e.hash = fs.copy_str("-")
         } else {
             e.hash = fs.copy_str(n.hash)
+        }
+        if kind == "remote" {
+            e.archive_hash = fs.copy_str(n.archive_hash)
+        } else {
+            e.archive_hash = fs.copy_str("")
         }
         e.is_test = n.is_test
         if n.is_test {
@@ -165,7 +173,22 @@ private fn append_dep_line(b: *strbuilder.StrBuilder, e: Entry, kind: str) {
     b.append(e.location)
     b.append(" ")
     b.append(e.hash)
+    if e.source == "remote" {
+        b.append(" ")
+        b.append(e.archive_hash)
+    }
     b.append("\n")
+}
+
+private fn has_remote(items: []Entry): bool {
+    var i: usize = 0
+    for i < items.len {
+        if items[i].source == "remote" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
 
 fn format(items: []Entry): str with (a: mem.Allocator) {
@@ -184,7 +207,12 @@ fn format(items: []Entry): str with (a: mem.Allocator) {
     sort_entries(&tests)
     var b = strbuilder.empty()
     b.append("# jog.lock: written by jog-build, do not edit\n")
-    b.append("lock 1\n")
+    // lock 2 when any remote line is present (extra archive-hash field).
+    if has_remote(items) {
+        b.append("lock 2\n")
+    } else {
+        b.append("lock 1\n")
+    }
     i = 0
     for i < prod.len {
         append_dep_line(&b, prod.get(i), "dep")
@@ -284,23 +312,38 @@ fn parse(src: str): (list.List<Entry>, bool) with (a: mem.Allocator) {
         }
         val head = words.get(0)
         if head == "lock" {
-            if saw_lock || words.len != 2 || words.get(1) != "1" {
+            if saw_lock || words.len != 2 {
+                bad_line = true
+            } else if words.get(1) != "1" && words.get(1) != "2" {
                 bad_line = true
             } else {
                 saw_lock = true
             }
         } else if head == "dep" || head == "dep.test" {
-            if !saw_lock || words.len != 6 {
+            if !saw_lock {
                 bad_line = true
-            } else {
+            } else if words.len == 6 {
                 var e: Entry
                 e.module = fs.copy_str(words.get(1))
                 e.version = fs.copy_str(words.get(2))
                 e.source = fs.copy_str(words.get(3))
                 e.location = fs.copy_str(words.get(4))
                 e.hash = fs.copy_str(words.get(5))
+                e.archive_hash = fs.copy_str("")
                 e.is_test = head == "dep.test"
                 xs.push(e)
+            } else if words.len == 7 && words.get(3) == "remote" {
+                var e: Entry
+                e.module = fs.copy_str(words.get(1))
+                e.version = fs.copy_str(words.get(2))
+                e.source = fs.copy_str(words.get(3))
+                e.location = fs.copy_str(words.get(4))
+                e.hash = fs.copy_str(words.get(5))
+                e.archive_hash = fs.copy_str(words.get(6))
+                e.is_test = head == "dep.test"
+                xs.push(e)
+            } else {
+                bad_line = true
             }
         } else {
             bad_line = true

@@ -1,0 +1,133 @@
+// Package src.fetch. Publishes testdata/pack/top into a temp index,
+// then fetches it into a temp cache and checks origin + require.
+
+import std.arena
+import std.fs
+import std.mem
+import std.os
+import std.testing
+
+import src.cache
+import src.host
+import src.index
+import src.manifest
+import src.pack
+import src.resolve
+import std.text
+
+private fn test_parent(path: str): str with (a: mem.Allocator) {
+    var i = path.len
+    for i > 0 {
+        i = i - 1
+        val c = path.ptr[i]
+        if c == '/' as u8 || c == '\\' as u8 {
+            return fs.copy_str(text.slice(path, 0, i))
+        }
+    }
+    return ""
+}
+
+private fn repo_root(): str with (a: mem.Allocator) {
+    val exe = os.argv(0)
+    val out_dir = test_parent(exe)
+    val root = test_parent(out_dir)
+    fs.free_str(out_dir)
+    return root
+}
+
+private fn jog_ver(): manifest.Version {
+    var (v, ok) = manifest.parse_version("0.0.1")
+    if !ok {
+        panic("0.0.1")
+    }
+    return v
+}
+
+private fn remove_tree(path: str) with (a: mem.Allocator) {
+    var (names, ok) = fs.list(path)
+    if !ok {
+        host.remove_file(path)
+        return
+    }
+    var i: usize = 0
+    for i < names.len {
+        val child = fs.join(path, names.get(i))
+        remove_tree(child)
+        fs.free_str(child)
+        i = i + 1
+    }
+    fs.free_names(&names)
+    host.remove_dir(path)
+}
+
+private fn as_bytes(s: str): bytes {
+    var data = bytes()
+    if s.len == 0 {
+        return data
+    }
+    data.ptr = s.ptr as *u8
+    data.len = s.len
+    return data
+}
+
+@test
+fn fetch_from_index_into_cache() with (t: testing.Testing) {
+    var ar = arena.init(0)
+    with (&ar) {
+        val root = repo_root()
+        val top = fs.join(root, "testdata/pack/top")
+        var (g, err) = resolve.resolve(top, jog_ver(), true)
+        t.expect(err == null)
+        val jogz = fs.join(root, "out/test-get/top.jogz")
+        var (path, sum, pok) = pack.pack(top, jogz, g)
+        t.expect(pok == null)
+
+        val idx = fs.join(root, "out/test-get/index")
+        remove_tree(idx)
+        var (dest, hash, perr) = index.publish_file(idx, path)
+        t.expect(perr == null)
+        t.expect(hash == sum)
+
+        val cache_root = fs.join(root, "out/test-get/cache")
+        remove_tree(cache_root)
+        host.mkdir(cache_root)
+
+        var (origin, ferr) = fetch_version(idx, cache_root, "top", "1.0.0")
+        t.expect(ferr == null)
+        t.expect(cache.has(cache_root, "top", "1.0.0"))
+        t.expect(origin.url.len > 0)
+        t.expect(origin.archive_hash.starts_with("sha256:"))
+
+        var (origin2, ok2) = cache.read_origin(cache_root, "top", "1.0.0")
+        t.expect(ok2)
+        t.expect(origin2.url == origin.url)
+        t.expect(origin2.archive_hash == origin.archive_hash)
+
+        val app = fs.join(root, "out/test-get/app")
+        remove_tree(app)
+        host.mkdir(app)
+        val mod_path = fs.join(app, "jog.mod")
+        val mod_body = "module app\nversion 0.1.0\nkind executable\njog 0.0.1\n"
+        t.expect(fs.write_all(mod_path, as_bytes(mod_body)) == null)
+        t.expect(add_require(app, "top", "1.0.0") == null)
+        var (again, rerr) = fs.read_all(mod_path)
+        t.expect(rerr == null)
+        val text_mod: str = again
+        t.expect(text_mod.ends_with("require top 1.0.0\n"))
+
+        cache.free_origin(&origin)
+        cache.free_origin(&origin2)
+        fs.free_str(dest)
+        fs.free_str(hash)
+        fs.free_str(path)
+        fs.free_str(sum)
+        fs.free_str(jogz)
+        fs.free_str(idx)
+        fs.free_str(cache_root)
+        fs.free_str(app)
+        fs.free_str(mod_path)
+        fs.free_str(top)
+        fs.free_str(root)
+    }
+    ar.release()
+}

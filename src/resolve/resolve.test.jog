@@ -73,7 +73,7 @@ fn missing_version_message() with (t: testing.Testing) {
     var ar = arena.init(0)
     with (&ar) {
         val msg = missing_cache_message("json", "1.4.0")
-        t.expectEq(msg, "module 'json' 1.4.0 is not in the cache; fetching is not available yet; require it by the path of its .jogz")
+        t.expectEq(msg, "module 'json' 1.4.0 is not in the cache; no index entry to fetch it; require it by the path of its .jogz or publish it into --index / JOG_INDEX")
     }
     ar.release()
 }

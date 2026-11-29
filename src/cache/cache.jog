@@ -673,3 +673,102 @@ fn install(root: str, jogz_path: str): (ArchiveManifest, error?) with (a: mem.Al
     free_manifest(&am)
     return blank, fail.ErrReported
 }
+
+// Remote-fetch origin recorded next to a cached module so jog.lock can
+// emit the remote source kind (notes/Packages.md). Written by get/fetch.
+
+struct Origin {
+    url: str
+    archive_hash: str
+}
+
+fn free_origin(o: *Origin) with (a: mem.Allocator) {
+    fs.free_str(o.url)
+    fs.free_str(o.archive_hash)
+    o.url = ""
+    o.archive_hash = ""
+}
+
+fn origin_path(root: str, module: str, version: str): str with (a: mem.Allocator) {
+    val base = module_dir(root, module, version)
+    val path = fs.join(base, "origin")
+    fs.free_str(base)
+    return path
+}
+
+private fn as_bytes_text(s: str): bytes {
+    var data = bytes()
+    if s.len == 0 {
+        return data
+    }
+    data.ptr = s.ptr as *u8
+    data.len = s.len
+    return data
+}
+
+fn write_origin(cache_root: str, module: str, version: str, url: str, archive_hash: str): error? with (a: mem.Allocator) {
+    val path = origin_path(cache_root, module, version)
+    var b = strbuilder.empty()
+    b.append("url ")
+    b.append(url)
+    b.append("\narchive-hash ")
+    b.append(archive_hash)
+    b.append("\n")
+    val body = fs.copy_str(b.str())
+    b.free()
+    val err = fs.write_all(path, as_bytes_text(body))
+    fs.free_str(body)
+    fs.free_str(path)
+    if err != null {
+        io.eprintln("jog-build: cannot write cache origin file")
+    }
+    return err
+}
+
+fn read_origin(cache_root: str, module: str, version: str): (Origin, bool) with (a: mem.Allocator) {
+    var blank: Origin
+    val path = origin_path(cache_root, module, version)
+    var (data, err) = fs.read_all(path)
+    fs.free_str(path)
+    if err != null {
+        return blank, false
+    }
+    val src: str = data
+    var url: str = ""
+    var ahash: str = ""
+    var at: usize = 0
+    for at < src.len {
+        val start = at
+        for at < src.len && src.ptr[at] != '\n' as u8 && src.ptr[at] != '\r' as u8 {
+            at = at + 1
+        }
+        val line = text.slice(src, start, at)
+        if at < src.len && src.ptr[at] == '\r' as u8 {
+            at = at + 1
+        }
+        if at < src.len && src.ptr[at] == '\n' as u8 {
+            at = at + 1
+        }
+        var words = line_words(line)
+        if words.len >= 2 {
+            if words.get(0) == "url" {
+                url = fs.copy_str(words.get(1))
+            } else if words.get(0) == "archive-hash" {
+                ahash = fs.copy_str(words.get(1))
+            }
+        }
+        words.free()
+    }
+    if data.len > 0 {
+        a.free(data)
+    }
+    if url.len == 0 || ahash.len == 0 {
+        fs.free_str(url)
+        fs.free_str(ahash)
+        return blank, false
+    }
+    var o: Origin
+    o.url = url
+    o.archive_hash = ahash
+    return o, true
+}
