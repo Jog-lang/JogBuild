@@ -1,0 +1,676 @@
+// Package src.index: a local package index that jog-build publish
+// writes and jog-build get (JOG-234) reads. Layout (Packages.md,
+// "Later" / index contract):
+//
+//     <index>/index                         "index 1"
+//     <index>/mod/<module>/versions         one semver per line, sorted
+//     <index>/mod/<module>/<version>/entry  archive metadata
+//     <index>/mod/<module>/<version>/<name>-<version>.jogz
+//
+// entry lines (same lexical rules as jog.mod):
+//     module <name>
+//     version <semver>
+//     kind library
+//     jog <semver>            optional
+//     require <mod> <ver>     zero or more (versions only)
+//     export <pkg>            zero or more
+//     hash sha256:<hex>
+//     file <name>-<version>.jogz
+//
+// Root comes from --index or JOG_INDEX. No HTTP in V1: "upload" is a
+// file copy into this tree. Get looks up versions + entry, then copies
+// the .jogz into <cache>/dl/ and unpacks with cache.install.
+
+import std.fs
+import std.io
+import std.list
+import std.mem
+import std.os
+import std.strbuilder
+
+import src.cache
+import src.fail
+import src.host
+import src.manifest
+import std.text
+import src.zip
+
+struct Entry {
+    module: str
+    version: str
+    hash: str
+    file: str
+    requires: list.List<str>
+    exports: list.List<str>
+    has_jog: bool
+    jog: str
+}
+
+fn free_entry(e: *Entry) with (a: mem.Allocator) {
+    fs.free_str(e.module)
+    fs.free_str(e.version)
+    fs.free_str(e.hash)
+    fs.free_str(e.file)
+    fs.free_str(e.jog)
+    var i: usize = 0
+    for i < e.requires.len {
+        fs.free_str(e.requires.get(i))
+        i = i + 1
+    }
+    e.requires.free()
+    i = 0
+    for i < e.exports.len {
+        fs.free_str(e.exports.get(i))
+        i = i + 1
+    }
+    e.exports.free()
+}
+
+// Index root from JOG_INDEX when set and non-empty. Empty means unset.
+fn root(): str with (a: mem.Allocator) {
+    var (env, ok) = os.env("JOG_INDEX")
+    if ok && env.len > 0 {
+        return fs.copy_str(env)
+    }
+    return ""
+}
+
+fn module_dir(index_root: str, name: str): str with (a: mem.Allocator) {
+    val mods = fs.join(index_root, "mod")
+    val dir = fs.join(mods, name)
+    fs.free_str(mods)
+    return dir
+}
+
+fn version_dir(index_root: str, name: str, version: str): str with (a: mem.Allocator) {
+    val base = module_dir(index_root, name)
+    val dir = fs.join(base, version)
+    fs.free_str(base)
+    return dir
+}
+
+fn jogz_path(index_root: str, name: str, version: str, file: str): str with (a: mem.Allocator) {
+    val dir = version_dir(index_root, name, version)
+    val path = fs.join(dir, file)
+    fs.free_str(dir)
+    return path
+}
+
+private fn ensure_dir(path: str) {
+    host.mkdir(path)
+}
+
+private fn mkdir_all(path: str): bool with (a: mem.Allocator) {
+    if path.len == 0 || path.len >= 4096 {
+        return false
+    }
+    var i: usize = 0
+    if path.len >= 2 && path.ptr[1] == ':' as u8 {
+        i = 2
+    }
+    for i < path.len {
+        val c = path.ptr[i]
+        if (c == '/' as u8 || c == '\\' as u8) && i > 0 {
+            ensure_dir(text.slice(path, 0, i))
+        }
+        i = i + 1
+    }
+    ensure_dir(path)
+    return fs.exists(path)
+}
+
+private fn as_bytes(s: str): bytes {
+    var data = bytes()
+    if s.len == 0 {
+        return data
+    }
+    data.ptr = s.ptr as *u8
+    data.len = s.len
+    return data
+}
+
+private fn line_words(line: str): list.List<str> with (a: mem.Allocator) {
+    var words: list.List<str>
+    var i: usize = 0
+    for i < line.len {
+        val c = line.ptr[i]
+        if c == ' ' as u8 || c == '\t' as u8 {
+            i = i + 1
+            continue
+        }
+        if c == '#' as u8 {
+            break
+        }
+        val start = i
+        for i < line.len {
+            val d = line.ptr[i]
+            if d == ' ' as u8 || d == '\t' as u8 || d == '#' as u8 {
+                break
+            }
+            i = i + 1
+        }
+        words.push(text.slice(line, start, i))
+    }
+    return words
+}
+
+private fn name_before(left: str, right: str): bool {
+    var n = left.len
+    if right.len < n {
+        n = right.len
+    }
+    var i: usize = 0
+    for i < n {
+        val lb = left.ptr[i]
+        val rb = right.ptr[i]
+        if lb < rb {
+            return true
+        }
+        if rb < lb {
+            return false
+        }
+        i = i + 1
+    }
+    return left.len < right.len
+}
+
+private fn sort_versions(xs: *list.List<str>) {
+    var i: usize = 1
+    for i < xs.len {
+        val key = xs.get(i)
+        var j = i
+        for j > 0 {
+            if !name_before(key, xs.get(j - 1)) {
+                break
+            }
+            xs.set(j, xs.get(j - 1))
+            j = j - 1
+        }
+        xs.set(j, key)
+        i = i + 1
+    }
+}
+
+private fn write_marker(index_root: str): bool with (a: mem.Allocator) {
+    if !mkdir_all(index_root) {
+        io.eprint("jog-build publish: cannot create index ")
+        io.eprintln(index_root)
+        return false
+    }
+    val path = fs.join(index_root, "index")
+    if fs.exists(path) {
+        fs.free_str(path)
+        return true
+    }
+    val ok = fs.write_all(path, as_bytes("index 1\n")) == null
+    if !ok {
+        io.eprint("jog-build publish: cannot write ")
+        io.eprintln(path)
+    }
+    fs.free_str(path)
+    return ok
+}
+
+/**
+ * Read the versions file for a module. Missing file is an empty list.
+ * @param index_root index root
+ * @param name module name
+ * @context a allocator for the owned version strings
+ * @return owned sorted versions
+ */
+fn list_versions(index_root: str, name: str): list.List<str> with (a: mem.Allocator) {
+    var out: list.List<str>
+    val base = module_dir(index_root, name)
+    val path = fs.join(base, "versions")
+    fs.free_str(base)
+    var (data, err) = fs.read_all(path)
+    fs.free_str(path)
+    if err != null {
+        return out
+    }
+    val src: str = data
+    var at: usize = 0
+    for at < src.len {
+        val start = at
+        for at < src.len && src.ptr[at] != '\n' as u8 && src.ptr[at] != '\r' as u8 {
+            at = at + 1
+        }
+        val line = text.slice(src, start, at)
+        if at < src.len && src.ptr[at] == '\r' as u8 {
+            at = at + 1
+        }
+        if at < src.len && src.ptr[at] == '\n' as u8 {
+            at = at + 1
+        }
+        val trimmed = line.trim()
+        if trimmed.len == 0 || trimmed.ptr[0] == '#' as u8 {
+            continue
+        }
+        out.push(fs.copy_str(trimmed))
+    }
+    a.free(data)
+    sort_versions(&out)
+    return out
+}
+
+private fn write_versions(index_root: str, name: str, versions: list.List<str>): bool with (a: mem.Allocator) {
+    val base = module_dir(index_root, name)
+    if !mkdir_all(base) {
+        io.eprint("jog-build publish: cannot create ")
+        io.eprintln(base)
+        fs.free_str(base)
+        return false
+    }
+    val path = fs.join(base, "versions")
+    fs.free_str(base)
+    var b = strbuilder.empty()
+    var i: usize = 0
+    for i < versions.len {
+        b.append(versions.get(i))
+        b.append("\n")
+        i = i + 1
+    }
+    val ok = fs.write_all(path, as_bytes(b.str())) == null
+    if !ok {
+        io.eprint("jog-build publish: cannot write ")
+        io.eprintln(path)
+    }
+    b.free()
+    fs.free_str(path)
+    return ok
+}
+
+private fn format_entry(e: Entry): str with (a: mem.Allocator) {
+    var b = strbuilder.empty()
+    b.append("module ")
+    b.append(e.module)
+    b.append("\nversion ")
+    b.append(e.version)
+    b.append("\nkind library\n")
+    if e.has_jog && e.jog.len > 0 {
+        b.append("jog ")
+        b.append(e.jog)
+        b.append("\n")
+    }
+    var i: usize = 0
+    for i < e.requires.len {
+        b.append("require ")
+        b.append(e.requires.get(i))
+        b.append("\n")
+        i = i + 1
+    }
+    i = 0
+    for i < e.exports.len {
+        b.append("export ")
+        b.append(e.exports.get(i))
+        b.append("\n")
+        i = i + 1
+    }
+    b.append("hash ")
+    b.append(e.hash)
+    b.append("\nfile ")
+    b.append(e.file)
+    b.append("\n")
+    val out = fs.copy_str(b.str())
+    b.free()
+    return out
+}
+
+/**
+ * Parse an entry file. Failures are printed.
+ * @param src entry text
+ * @context a allocator for owned fields
+ * @return the entry, or ErrReported
+ */
+fn parse_entry(src: str): (Entry, error?) with (a: mem.Allocator) {
+    var e: Entry
+    var saw_module = false
+    var saw_version = false
+    var saw_hash = false
+    var saw_file = false
+    var failed = false
+    var at: usize = 0
+    for at < src.len {
+        if failed {
+            break
+        }
+        val start = at
+        for at < src.len && src.ptr[at] != '\n' as u8 && src.ptr[at] != '\r' as u8 {
+            at = at + 1
+        }
+        val line = text.slice(src, start, at)
+        if at < src.len && src.ptr[at] == '\r' as u8 {
+            at = at + 1
+        }
+        if at < src.len && src.ptr[at] == '\n' as u8 {
+            at = at + 1
+        }
+        var words = line_words(line)
+        if words.len == 0 {
+            words.free()
+            continue
+        }
+        val first = words.get(0)
+        if first == "module" {
+            if saw_module || words.len != 2 {
+                io.eprintln("jog-build: index entry: bad module line")
+                failed = true
+            } else {
+                saw_module = true
+                e.module = fs.copy_str(words.get(1))
+            }
+        } else if first == "version" {
+            if saw_version || words.len != 2 {
+                io.eprintln("jog-build: index entry: bad version line")
+                failed = true
+            } else {
+                saw_version = true
+                e.version = fs.copy_str(words.get(1))
+            }
+        } else if first == "kind" {
+            if words.len != 2 || words.get(1) != "library" {
+                io.eprintln("jog-build: index entry: kind must be library")
+                failed = true
+            }
+        } else if first == "jog" {
+            if words.len != 2 {
+                io.eprintln("jog-build: index entry: bad jog line")
+                failed = true
+            } else {
+                e.has_jog = true
+                e.jog = fs.copy_str(words.get(1))
+            }
+        } else if first == "require" {
+            if words.len != 3 {
+                io.eprintln("jog-build: index entry: bad require line")
+                failed = true
+            } else {
+                var b = strbuilder.empty()
+                b.append(words.get(1))
+                b.append(" ")
+                b.append(words.get(2))
+                e.requires.push(fs.copy_str(b.str()))
+                b.free()
+            }
+        } else if first == "export" {
+            if words.len != 2 {
+                io.eprintln("jog-build: index entry: bad export line")
+                failed = true
+            } else {
+                e.exports.push(fs.copy_str(words.get(1)))
+            }
+        } else if first == "hash" {
+            if saw_hash || words.len != 2 {
+                io.eprintln("jog-build: index entry: bad hash line")
+                failed = true
+            } else {
+                saw_hash = true
+                e.hash = fs.copy_str(words.get(1))
+            }
+        } else if first == "file" {
+            if saw_file || words.len != 2 {
+                io.eprintln("jog-build: index entry: bad file line")
+                failed = true
+            } else {
+                saw_file = true
+                e.file = fs.copy_str(words.get(1))
+            }
+        } else {
+            io.eprint("jog-build: index entry: unknown directive '")
+            io.eprint(first)
+            io.eprintln("'")
+            failed = true
+        }
+        words.free()
+    }
+    if failed || !saw_module || !saw_version || !saw_hash || !saw_file {
+        if !failed {
+            io.eprintln("jog-build: index entry needs module, version, hash, and file")
+        }
+        free_entry(&e)
+        var blank: Entry
+        return blank, fail.ErrReported
+    }
+    return e, null
+}
+
+/**
+ * Load one published entry. Missing files are ErrNotFound.
+ * @param index_root index root
+ * @param name module
+ * @param version semver
+ * @context a allocator for the entry
+ * @return entry or error
+ */
+fn lookup(index_root: str, name: str, version: str): (Entry, error?) with (a: mem.Allocator) {
+    var blank: Entry
+    val dir = version_dir(index_root, name, version)
+    val path = fs.join(dir, "entry")
+    fs.free_str(dir)
+    var (data, err) = fs.read_all(path)
+    fs.free_str(path)
+    if err != null {
+        return blank, err
+    }
+    val src: str = data
+    var (e, pok) = parse_entry(src)
+    a.free(data)
+    if pok != null {
+        return blank, pok
+    }
+    return e, null
+}
+
+/**
+ * Path to the .jogz for a looked-up entry.
+ * @context a allocator for the path
+ */
+fn archive_path(index_root: str, e: Entry): str with (a: mem.Allocator) {
+    return jogz_path(index_root, e.module, e.version, e.file)
+}
+
+private fn default_file_name(module: str, version: str): str with (a: mem.Allocator) {
+    var b = strbuilder.empty()
+    b.append(module)
+    b.append("-")
+    b.append(version)
+    b.append(".jogz")
+    val out = fs.copy_str(b.str())
+    b.free()
+    return out
+}
+
+private fn entry_from_archive(am: cache.ArchiveManifest): (Entry, bool) with (a: mem.Allocator) {
+    var e: Entry
+    e.module = fs.copy_str(am.m.module)
+    e.version = manifest.version_text(am.m.version)
+    e.hash = fs.copy_str(am.hash)
+    e.file = default_file_name(e.module, e.version)
+    if am.m.has_jog {
+        e.has_jog = true
+        e.jog = manifest.version_text(am.m.jog)
+    }
+    var i: usize = 0
+    for i < am.m.requires.len {
+        val r = am.m.requires.get(i)
+        var b = strbuilder.empty()
+        b.append(r.module)
+        b.append(" ")
+        if r.is_path {
+            // Archive manifests should already be version-only.
+            b.append(r.spec)
+        } else {
+            b.append(r.spec)
+        }
+        e.requires.push(fs.copy_str(b.str()))
+        b.free()
+        i = i + 1
+    }
+    i = 0
+    for i < am.m.exports.len {
+        e.exports.push(fs.copy_str(am.m.exports.get(i)))
+        i = i + 1
+    }
+    return e, true
+}
+
+private fn versions_add(versions: *list.List<str>, version: str): bool with (a: mem.Allocator) {
+    var i: usize = 0
+    for i < versions.len {
+        if versions.get(i) == version {
+            return false
+        }
+        i = i + 1
+    }
+    versions.push(fs.copy_str(version))
+    sort_versions(versions)
+    return true
+}
+
+/**
+ * Publish a .jogz into the index. Same module+version with a different
+ * content hash is rejected. Same hash is success (idempotent).
+ * @param index_root index directory
+ * @param jogz_path path to the archive
+ * @context a allocator for temps
+ * @return the entry path printed by the caller, ErrReported on failure
+ */
+fn publish_file(index_root: str, jogz_path: str): (str, str, error?) with (a: mem.Allocator) {
+    if !write_marker(index_root) {
+        return "", "", fail.ErrReported
+    }
+    var (arc, aerr) = fs.read_all(jogz_path)
+    if aerr != null {
+        io.eprint("jog-build publish: cannot read ")
+        io.eprintln(jogz_path)
+        return "", "", aerr
+    }
+    var (ents, msg, rok) = zip.read(arc)
+    if !rok {
+        io.eprint("jog-build publish: ")
+        io.eprintln(msg)
+        zip.free_text(msg)
+        a.free(arc)
+        return "", "", fail.ErrReported
+    }
+    zip.free_text(msg)
+    var man_data = bytes()
+    var found = false
+    var i: usize = 0
+    for i < ents.len {
+        val e = ents.get(i)
+        if e.name == "manifest" {
+            man_data = e.data
+            found = true
+            break
+        }
+        i = i + 1
+    }
+    if !found {
+        io.eprintln("jog-build publish: archive has no manifest")
+        ents.free()
+        a.free(arc)
+        return "", "", fail.ErrReported
+    }
+    var man_text: str = man_data
+    var (am, pok) = cache.read_archive_manifest(man_text)
+    ents.free()
+    if pok != null {
+        a.free(arc)
+        return "", "", pok
+    }
+    var (entry, eok) = entry_from_archive(am)
+    if !eok {
+        cache.free_manifest(&am)
+        a.free(arc)
+        free_entry(&entry)
+        return "", "", fail.ErrReported
+    }
+    // Idempotent / conflict check.
+    var (existing, lerr) = lookup(index_root, entry.module, entry.version)
+    if lerr == null {
+        if existing.hash == entry.hash {
+            val path = archive_path(index_root, existing)
+            free_entry(&existing)
+            cache.free_manifest(&am)
+            a.free(arc)
+            val hash = fs.copy_str(entry.hash)
+            free_entry(&entry)
+            return path, hash, null
+        }
+        io.eprint("jog-build publish: two different archives claim to be '")
+        io.eprint(entry.module)
+        io.eprint(" ")
+        io.eprint(entry.version)
+        io.eprintln("'")
+        free_entry(&existing)
+        cache.free_manifest(&am)
+        a.free(arc)
+        free_entry(&entry)
+        return "", "", fail.ErrReported
+    }
+
+    val dest_dir = version_dir(index_root, entry.module, entry.version)
+    if !mkdir_all(dest_dir) {
+        io.eprint("jog-build publish: cannot create ")
+        io.eprintln(dest_dir)
+        fs.free_str(dest_dir)
+        cache.free_manifest(&am)
+        a.free(arc)
+        free_entry(&entry)
+        return "", "", fail.ErrReported
+    }
+    val dest_jogz = fs.join(dest_dir, entry.file)
+    val entry_path = fs.join(dest_dir, "entry")
+    fs.free_str(dest_dir)
+    if fs.write_all(dest_jogz, arc) != null {
+        io.eprint("jog-build publish: cannot write ")
+        io.eprintln(dest_jogz)
+        fs.free_str(dest_jogz)
+        fs.free_str(entry_path)
+        cache.free_manifest(&am)
+        a.free(arc)
+        free_entry(&entry)
+        return "", "", fail.ErrReported
+    }
+    a.free(arc)
+    val body = format_entry(entry)
+    if fs.write_all(entry_path, as_bytes(body)) != null {
+        io.eprint("jog-build publish: cannot write ")
+        io.eprintln(entry_path)
+        fs.free_str(body)
+        fs.free_str(dest_jogz)
+        fs.free_str(entry_path)
+        cache.free_manifest(&am)
+        free_entry(&entry)
+        return "", "", fail.ErrReported
+    }
+    fs.free_str(body)
+    fs.free_str(entry_path)
+
+    var versions = list_versions(index_root, entry.module)
+    _ = versions_add(&versions, entry.version)
+    if !write_versions(index_root, entry.module, versions) {
+        var k: usize = 0
+        for k < versions.len {
+            fs.free_str(versions.get(k))
+            k = k + 1
+        }
+        versions.free()
+        fs.free_str(dest_jogz)
+        cache.free_manifest(&am)
+        free_entry(&entry)
+        return "", "", fail.ErrReported
+    }
+    var k: usize = 0
+    for k < versions.len {
+        fs.free_str(versions.get(k))
+        k = k + 1
+    }
+    versions.free()
+
+    val hash = fs.copy_str(entry.hash)
+    cache.free_manifest(&am)
+    free_entry(&entry)
+    return dest_jogz, hash, null
+}

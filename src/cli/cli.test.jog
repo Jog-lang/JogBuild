@@ -73,6 +73,33 @@ fn pack_accepts_output() with (t: testing.Testing) {
 }
 
 @test
+fn publish_accepts_index_file_and_output() with (t: testing.Testing) {
+    with (mem.heap()) {
+        var args: list.List<str>
+        args.push("--index")
+        args.push("/tmp/jog-index")
+        args.push("--file")
+        args.push("out/lib.jogz")
+        var (f, ok) = parse_flags("publish", args.slice_view())
+        t.expect(ok)
+        t.expect(f.index == "/tmp/jog-index")
+        t.expect(f.file == "out/lib.jogz")
+        args.free()
+        var eq: list.List<str>
+        eq.push("--index=/tmp/i")
+        eq.push("--file=a.jogz")
+        eq.push("-o")
+        eq.push("out/x.jogz")
+        var (g, gok) = parse_flags("publish", eq.slice_view())
+        t.expect(gok)
+        t.expect(g.index == "/tmp/i")
+        t.expect(g.file == "a.jogz")
+        t.expect(g.output == "out/x.jogz")
+        eq.free()
+    }
+}
+
+@test
 fn deps_flags_sets_flags_only() with (t: testing.Testing) {
     with (mem.heap()) {
         var args: list.List<str>

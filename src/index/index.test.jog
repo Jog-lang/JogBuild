@@ -1,0 +1,140 @@
+// Package src.index. Packs testdata/pack/top, publishes into a temp
+// index, and checks lookup + versions round-trip.
+
+import std.arena
+import std.fs
+import std.mem
+import std.os
+import std.testing
+
+import src.host
+import src.manifest
+import src.pack
+import src.resolve
+import std.text
+
+private fn test_parent(path: str): str with (a: mem.Allocator) {
+    var i = path.len
+    for i > 0 {
+        i = i - 1
+        val c = path.ptr[i]
+        if c == '/' as u8 || c == '\\' as u8 {
+            return fs.copy_str(text.slice(path, 0, i))
+        }
+    }
+    return ""
+}
+
+private fn repo_root(): str with (a: mem.Allocator) {
+    val exe = os.argv(0)
+    val out_dir = test_parent(exe)
+    val root = test_parent(out_dir)
+    fs.free_str(out_dir)
+    return root
+}
+
+private fn jog_ver(): manifest.Version {
+    var (v, ok) = manifest.parse_version("0.0.1")
+    if !ok {
+        panic("0.0.1")
+    }
+    return v
+}
+
+private fn remove_tree(path: str) with (a: mem.Allocator) {
+    var (names, ok) = fs.list(path)
+    if !ok {
+        host.remove_file(path)
+        return
+    }
+    var i: usize = 0
+    for i < names.len {
+        val child = fs.join(path, names.get(i))
+        remove_tree(child)
+        fs.free_str(child)
+        i = i + 1
+    }
+    fs.free_names(&names)
+    host.remove_dir(path)
+}
+
+@test
+fn publish_pack_lookup_round_trip() with (t: testing.Testing) {
+    var ar = arena.init(0)
+    with (&ar) {
+        val root = repo_root()
+        val top = fs.join(root, "testdata/pack/top")
+        var (g, err) = resolve.resolve(top, jog_ver(), true)
+        t.expect(err == null)
+        val jogz = fs.join(root, "out/test-publish/top.jogz")
+        var (path, sum, pok) = pack.pack(top, jogz, g)
+        t.expect(pok == null)
+        t.expect(path.len > 0)
+        t.expect(sum.starts_with("sha256:"))
+
+        val idx = fs.join(root, "out/test-publish/index")
+        remove_tree(idx)
+        var (dest, hash, perr) = publish_file(idx, path)
+        t.expect(perr == null)
+        t.expect(hash == sum)
+        t.expect(fs.exists(dest))
+
+        var (entry, lerr) = lookup(idx, "top", "1.0.0")
+        t.expect(lerr == null)
+        t.expect(entry.module == "top")
+        t.expect(entry.version == "1.0.0")
+        t.expect(entry.hash == sum)
+        t.expect(entry.file == "top-1.0.0.jogz")
+        t.expect(entry.exports.len == 1)
+        t.expect(entry.exports.get(0) == "shapes")
+        t.expect(entry.requires.len == 1)
+        t.expect(entry.requires.get(0) == "base 0.3.0")
+
+        var versions = list_versions(idx, "top")
+        t.expect(versions.len == 1)
+        t.expect(versions.get(0) == "1.0.0")
+
+        // Idempotent republish.
+        var (dest2, hash2, perr2) = publish_file(idx, path)
+        t.expect(perr2 == null)
+        t.expect(hash2 == sum)
+        t.expect(dest2 == dest)
+
+        free_entry(&entry)
+        var k: usize = 0
+        for k < versions.len {
+            fs.free_str(versions.get(k))
+            k = k + 1
+        }
+        versions.free()
+        fs.free_str(dest)
+        fs.free_str(dest2)
+        fs.free_str(hash)
+        fs.free_str(hash2)
+        fs.free_str(path)
+        fs.free_str(sum)
+        fs.free_str(jogz)
+        fs.free_str(idx)
+        fs.free_str(top)
+        fs.free_str(root)
+    }
+    ar.release()
+}
+
+@test
+fn parse_entry_round_trip() with (t: testing.Testing) {
+    with (mem.heap()) {
+        val src = "module greeter\nversion 0.1.0\nkind library\njog 0.0.1\nrequire mathx 1.2.0\nexport greeter\nhash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nfile greeter-0.1.0.jogz\n"
+        var (e, err) = parse_entry(src)
+        t.expect(err == null)
+        t.expect(e.module == "greeter")
+        t.expect(e.version == "0.1.0")
+        t.expect(e.has_jog)
+        t.expect(e.jog == "0.0.1")
+        t.expect(e.requires.len == 1)
+        t.expect(e.requires.get(0) == "mathx 1.2.0")
+        t.expect(e.exports.get(0) == "greeter")
+        t.expect(e.file == "greeter-0.1.0.jogz")
+        free_entry(&e)
+    }
+}
