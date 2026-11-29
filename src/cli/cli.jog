@@ -18,7 +18,9 @@ import std.os
 import std.proc
 import std.strbuilder
 
+import src.cache
 import src.compiler
+import src.fetch
 import src.host
 import src.index
 import src.lockfile
@@ -42,6 +44,7 @@ struct Flags {
     name: str
     index: str
     file: str
+    version_arg: str
     rest: i64
 }
 
@@ -67,6 +70,8 @@ fn usage(to_err: bool) {
     say(to_err, "  jog-build pack [-o file]                         write out/<name>-<version>.jogz (library only)")
     say(to_err, "  jog-build publish [--index dir] [--file archive.jogz] [-o file]")
     say(to_err, "                                                   pack (unless --file) and write into a package index")
+    say(to_err, "  jog-build get [--index dir] <module> [<version>] fetch from the index into the cache, add require")
+    say(to_err, "  jog-build get [--index dir] --file archive.jogz  install a local .jogz into the cache, add require")
     say(to_err, "  jog-build deps [--flags] [--test] [--config name] resolve, write jog.lock, and list the modules")
     say(to_err, "  jog-build deps --flags                           print only production --module arguments for jog")
     say(to_err, "  jog-build deps --flags --test                    include require.test --module mappings")
@@ -92,7 +97,7 @@ private fn known(command: str): bool {
     if command == "test" || command == "pack" || command == "deps" || command == "publish" {
         return true
     }
-    return false
+    return command == "get"
 }
 
 private fn args_from(args: []str, start: usize): []str {
@@ -136,15 +141,28 @@ fn parse_flags(command: str, args: []str): (Flags, bool) {
             i = next
             continue
         }
-        if command != "init" {
-            return f, false
+        if command == "init" {
+            positionals = positionals + 1
+            if positionals > 1 {
+                return f, false
+            }
+            f.name = arg
+            i = i + 1
+            continue
         }
-        positionals = positionals + 1
-        if positionals > 1 {
-            return f, false
+        if command == "get" {
+            positionals = positionals + 1
+            if positionals == 1 {
+                f.name = arg
+            } else if positionals == 2 {
+                f.version_arg = arg
+            } else {
+                return f, false
+            }
+            i = i + 1
+            continue
         }
-        f.name = arg
-        i = i + 1
+        return f, false
     }
     return f, true
 }
@@ -245,7 +263,7 @@ private fn apply_long(command: str, f: *Flags, arg: str, args: []str, i: usize):
         return true, next
     }
     if arg == "--index" || arg.starts_with("--index=") {
-        if command != "publish" || f.index.len != 0 {
+        if (command != "publish" && command != "get") || f.index.len != 0 {
             return false, 0
         }
         var value: str = ""
@@ -266,7 +284,7 @@ private fn apply_long(command: str, f: *Flags, arg: str, args: []str, i: usize):
         return true, next
     }
     if arg == "--file" || arg.starts_with("--file=") {
-        if command != "publish" || f.file.len != 0 {
+        if (command != "publish" && command != "get") || f.file.len != 0 {
             return false, 0
         }
         var value: str = ""
@@ -525,6 +543,20 @@ private fn load(): (Loaded, error?) with (a: mem.Allocator) {
         io.eprintln("jog-build: cannot read the compiler version")
         return loaded, vok
     }
+    // Prefetch version requires from JOG_INDEX before resolve (avoids an
+    // index↔resolve import cycle through src.fetch).
+    val idx = index.root()
+    val cache_root = cache.dir()
+    if idx.len > 0 && cache_root.len > 0 {
+        val perr = fetch.prefetch_root(root, idx, cache_root)
+        if perr != null {
+            fs.free_str(idx)
+            fs.free_str(cache_root)
+            return loaded, perr
+        }
+    }
+    fs.free_str(idx)
+    fs.free_str(cache_root)
     // Always resolve require.test so jog.lock can record dep.test lines.
     var (g, gok) = resolve.resolve(root, ver, true)
     if gok != null {
@@ -783,7 +815,7 @@ fn cmd_pack(f: Flags): i32 with (a: mem.Allocator) {
     return code
 }
 
-private fn resolve_index_root(f: Flags): (str, bool) with (a: mem.Allocator) {
+private fn resolve_index_root(f: Flags, command: str): (str, bool) with (a: mem.Allocator) {
     if f.index.len > 0 {
         return fs.copy_str(f.index), true
     }
@@ -791,12 +823,14 @@ private fn resolve_index_root(f: Flags): (str, bool) with (a: mem.Allocator) {
     if env.len > 0 {
         return env, true
     }
-    io.eprintln("jog-build publish: pass --index <dir> or set JOG_INDEX")
+    io.eprint("jog-build ")
+    io.eprint(command)
+    io.eprintln(": pass --index <dir> or set JOG_INDEX")
     return "", false
 }
 
 private fn publish_in(f: Flags): i32 with (a: mem.Allocator) {
-    var (index_root, iok) = resolve_index_root(f)
+    var (index_root, iok) = resolve_index_root(f, "publish")
     if !iok {
         return 1
     }
@@ -859,6 +893,148 @@ fn cmd_publish(f: Flags): i32 with (a: mem.Allocator) {
     var code: i32 = 1
     with (&ar) {
         code = publish_in(f)
+    }
+    ar.release()
+    return code
+}
+
+private fn get_in(f: Flags): i32 with (a: mem.Allocator) {
+    var (root, rok) = resolve.module_root()
+    if rok != null {
+        io.eprintln("jog-build get: cannot find jog.mod")
+        return 1
+    }
+    val cache_root = cache_dir_or_fail()
+    if cache_root.len == 0 {
+        return 1
+    }
+    var module: str = ""
+    var version: str = ""
+    var owned_version = false
+    if f.file.len > 0 {
+        if f.name.len > 0 || f.version_arg.len > 0 {
+            io.eprintln("jog-build get: --file does not take <module> [<version>]")
+            fs.free_str(cache_root)
+            return 2
+        }
+        var (am, origin, err) = fetch.install_from(cache_root, f.file)
+        if err != null {
+            fs.free_str(cache_root)
+            return 1
+        }
+        module = fs.copy_str(am.m.module)
+        version = manifest.version_text(am.m.version)
+        owned_version = true
+        cache.free_manifest(&am)
+        cache.free_origin(&origin)
+    } else {
+        if f.name.len == 0 {
+            io.eprintln("jog-build get: expected <module> [<version>] or --file archive.jogz")
+            fs.free_str(cache_root)
+            return 2
+        }
+        var (index_root, iok) = resolve_index_root(f, "get")
+        if !iok {
+            fs.free_str(cache_root)
+            return 1
+        }
+        var (ver, verr) = fetch.resolve_version(index_root, f.name, f.version_arg)
+        if verr != null {
+            io.eprint("jog-build get: no index entry for '")
+            io.eprint(f.name)
+            if f.version_arg.len > 0 {
+                io.eprint(" ")
+                io.eprint(f.version_arg)
+            }
+            io.eprintln("'")
+            fs.free_str(index_root)
+            fs.free_str(cache_root)
+            return 1
+        }
+        var (origin, ferr) = fetch.fetch_version(index_root, cache_root, f.name, ver)
+        fs.free_str(index_root)
+        if ferr != null {
+            fs.free_str(ver)
+            fs.free_str(cache_root)
+            return 1
+        }
+        cache.free_origin(&origin)
+        module = fs.copy_str(f.name)
+        version = ver
+        owned_version = true
+    }
+    val add_err = fetch.add_require(root, module, version)
+    if add_err != null {
+        fs.free_str(module)
+        if owned_version {
+            fs.free_str(version)
+        }
+        fs.free_str(cache_root)
+        return 1
+    }
+    // Refresh lock with the new require (may be remote).
+    var (jog, found) = compiler.find()
+    if found != null {
+        io.eprintln("jog-build: compiler not found. Set JOG, or put jog on PATH")
+        fs.free_str(module)
+        if owned_version {
+            fs.free_str(version)
+        }
+        fs.free_str(cache_root)
+        return 1
+    }
+    var (ver_jog, vok) = compiler.version(jog)
+    if vok != null {
+        io.eprintln("jog-build: cannot read the compiler version")
+        fs.free_str(module)
+        if owned_version {
+            fs.free_str(version)
+        }
+        fs.free_str(cache_root)
+        return 1
+    }
+    var (g, gok) = resolve.resolve(root, ver_jog, true)
+    if gok != null {
+        fs.free_str(module)
+        if owned_version {
+            fs.free_str(version)
+        }
+        fs.free_str(cache_root)
+        return 1
+    }
+    if !write_lock(root, g) {
+        fs.free_str(module)
+        if owned_version {
+            fs.free_str(version)
+        }
+        fs.free_str(cache_root)
+        return 1
+    }
+    io.print("got ")
+    io.print(module)
+    io.print(" ")
+    io.println(version)
+    fs.free_str(module)
+    if owned_version {
+        fs.free_str(version)
+    }
+    fs.free_str(cache_root)
+    return 0
+}
+
+private fn cache_dir_or_fail(): str with (a: mem.Allocator) {
+    val root = cache.dir()
+    if root.len == 0 {
+        io.eprintln("jog-build get: no cache directory; set JOG_CACHE")
+    }
+    return root
+}
+
+fn cmd_get(f: Flags): i32 with (a: mem.Allocator) {
+    var ar = arena.init(0)
+    var code: i32 = 1
+    with (&ar) {
+        code = get_in(f)
     }
     ar.release()
     return code
@@ -963,6 +1139,9 @@ private fn dispatch(args: []str): i32 with (a: mem.Allocator) {
     }
     if command == "publish" {
         return cmd_publish(f)
+    }
+    if command == "get" {
+        return cmd_get(f)
     }
     return cmd_deps(f)
 }

@@ -1,0 +1,451 @@
+// Package src.fetch: jog-build get and pre-resolve fetching from the
+// local package index (src.index, JOG-235). Flow: index.lookup +
+// archive_path → copy into <cache>/dl/ → cache.install → cache origin
+// for the remote lock kind. notes/Packages.md ("Later", "Package index").
+
+import std.error as errors
+import std.fs
+import std.io
+import std.mem
+import std.strbuilder
+
+import src.cache
+import src.fail
+import src.hash
+import src.host
+import src.index
+import src.manifest
+import std.text
+
+fn dl_dir(root: str): str with (a: mem.Allocator) {
+    return fs.join(root, "dl")
+}
+
+fn dl_path(root: str, module: str, version: str): str with (a: mem.Allocator) {
+    val dir = dl_dir(root)
+    var b = strbuilder.empty()
+    b.append(dir)
+    b.append("/")
+    b.append(module)
+    b.append("-")
+    b.append(version)
+    b.append(".jogz")
+    val out = fs.copy_str(b.str())
+    b.free()
+    fs.free_str(dir)
+    return out
+}
+
+private fn ensure_dir(path: str) {
+    host.mkdir(path)
+}
+
+private fn mkdir_all(path: str): bool with (a: mem.Allocator) {
+    if path.len == 0 || path.len >= 4096 {
+        return false
+    }
+    var i: usize = 0
+    if path.len >= 2 && path.ptr[1] == ':' as u8 {
+        i = 2
+    }
+    for i < path.len {
+        val c = path.ptr[i]
+        if (c == '/' as u8 || c == '\\' as u8) && i > 0 {
+            ensure_dir(text.slice(path, 0, i))
+        }
+        i = i + 1
+    }
+    ensure_dir(path)
+    return fs.exists(path)
+}
+
+private fn parent_of(path: str): str {
+    var i = path.len
+    for i > 0 {
+        i = i - 1
+        val c = path.ptr[i]
+        if c == '/' as u8 || c == '\\' as u8 {
+            if i == 0 {
+                return text.slice(path, 0, 1)
+            }
+            return text.slice(path, 0, i)
+        }
+    }
+    return ""
+}
+
+fn archive_sha(data: bytes): str with (a: mem.Allocator) {
+    val hex = hash.sha256_hex(data)
+    var b = strbuilder.empty()
+    b.append("sha256:")
+    b.append(hex)
+    val out = fs.copy_str(b.str())
+    b.free()
+    hash.free_text(hex)
+    return out
+}
+
+/**
+ * Copy a .jogz into <cache>/dl/, install into mod/, and record origin.
+ * `from` is the path used as the remote location in jog.lock.
+ */
+fn install_from(cache_root: str, from: str): (cache.ArchiveManifest, cache.Origin, error?) with (a: mem.Allocator) {
+    var blank_am: cache.ArchiveManifest
+    var blank_o: cache.Origin
+    var (data, rerr) = fs.read_all(from)
+    if rerr != null {
+        io.eprint("jog-build get: cannot read archive '")
+        io.eprint(from)
+        io.eprintln("'")
+        return blank_am, blank_o, rerr
+    }
+    val ahash = archive_sha(data)
+    val tmp_root = fs.join(cache_root, "tmp")
+    if !mkdir_all(tmp_root) {
+        if data.len > 0 {
+            a.free(data)
+        }
+        fs.free_str(ahash)
+        fs.free_str(tmp_root)
+        io.eprintln("jog-build get: cannot create cache temp directory")
+        return blank_am, blank_o, fail.ErrReported
+    }
+    var staging_b = strbuilder.empty()
+    staging_b.append(tmp_root)
+    staging_b.append("/fetch.jogz")
+    val staging = fs.copy_str(staging_b.str())
+    staging_b.free()
+    fs.free_str(tmp_root)
+    if fs.write_all(staging, data) != null {
+        if data.len > 0 {
+            a.free(data)
+        }
+        fs.free_str(ahash)
+        fs.free_str(staging)
+        io.eprintln("jog-build get: cannot stage archive in cache")
+        return blank_am, blank_o, fail.ErrReported
+    }
+    if data.len > 0 {
+        a.free(data)
+    }
+    var (am, iok) = cache.install(cache_root, staging)
+    if iok != null {
+        fs.free_str(ahash)
+        fs.free_str(staging)
+        return blank_am, blank_o, iok
+    }
+    val ver = manifest.version_text(am.m.version)
+    val dest = dl_path(cache_root, am.m.module, ver)
+    val dparent = parent_of(dest)
+    if dparent.len > 0 {
+        _ = mkdir_all(dparent)
+    }
+    var (again, r2) = fs.read_all(staging)
+    if r2 == null {
+        _ = fs.write_all(dest, again)
+        if again.len > 0 {
+            a.free(again)
+        }
+    }
+    fs.free_str(staging)
+    val werr = cache.write_origin(cache_root, am.m.module, ver, from, ahash)
+    if werr != null {
+        fs.free_str(ver)
+        fs.free_str(dest)
+        fs.free_str(ahash)
+        cache.free_manifest(&am)
+        return blank_am, blank_o, werr
+    }
+    var o: cache.Origin
+    o.url = fs.copy_str(from)
+    o.archive_hash = ahash
+    fs.free_str(ver)
+    fs.free_str(dest)
+    return am, o, null
+}
+
+private fn split_require(spec: str): (str, str, bool) {
+    var i: usize = 0
+    for i < spec.len {
+        if spec.ptr[i] == ' ' as u8 {
+            if i == 0 || i + 1 >= spec.len {
+                return "", "", false
+            }
+            return text.slice(spec, 0, i), text.slice(spec, i + 1, spec.len), true
+        }
+        i = i + 1
+    }
+    return "", "", false
+}
+
+private fn fetch_requires(index_root: str, cache_root: str, entry: index.Entry): error? with (a: mem.Allocator) {
+    var i: usize = 0
+    for i < entry.requires.len {
+        val line = entry.requires.get(i)
+        var (dep, ver, ok) = split_require(line)
+        if ok && !cache.has(cache_root, dep, ver) {
+            var (origin, ferr) = fetch_version(index_root, cache_root, dep, ver)
+            if ferr == null {
+                cache.free_origin(&origin)
+            } else if ferr != errors.ErrNotFound {
+                // Hard failure (I/O / hash). Missing index entries are left
+                // for resolve to report.
+                return ferr
+            }
+        }
+        i = i + 1
+    }
+    return null
+}
+
+/**
+ * Fetch module@version from the local package index into the cache.
+ * Also fetches indexed requires of that entry when they are missing.
+ */
+fn fetch_version(index_root: str, cache_root: str, module: str, version: str): (cache.Origin, error?) with (a: mem.Allocator) {
+    var blank: cache.Origin
+    if index_root.len == 0 {
+        return blank, errors.ErrNotFound
+    }
+    if cache.has(cache_root, module, version) {
+        var (existing, ok) = cache.read_origin(cache_root, module, version)
+        if ok {
+            return existing, null
+        }
+        // Present without origin: treat as already satisfied for recursion.
+        return blank, null
+    }
+    var (entry, lerr) = index.lookup(index_root, module, version)
+    if lerr != null {
+        return blank, lerr
+    }
+    val jogz = index.archive_path(index_root, entry)
+    if !fs.exists(jogz) {
+        io.eprint("jog-build get: index entry for '")
+        io.eprint(module)
+        io.eprint(" ")
+        io.eprint(version)
+        io.eprintln("' has no archive file")
+        index.free_entry(&entry)
+        fs.free_str(jogz)
+        return blank, fail.ErrReported
+    }
+    var (am, o, err) = install_from(cache_root, jogz)
+    fs.free_str(jogz)
+    if err != null {
+        index.free_entry(&entry)
+        return blank, err
+    }
+    if am.m.module != module {
+        io.eprint("jog-build get: archive module '")
+        io.eprint(am.m.module)
+        io.eprint("' does not match requested '")
+        io.eprint(module)
+        io.eprintln("'")
+        cache.free_manifest(&am)
+        cache.free_origin(&o)
+        index.free_entry(&entry)
+        return blank, fail.ErrReported
+    }
+    val ver = manifest.version_text(am.m.version)
+    val same = ver == version
+    fs.free_str(ver)
+    if !same {
+        io.eprint("jog-build get: archive version does not match requested '")
+        io.eprint(version)
+        io.eprintln("'")
+        cache.free_manifest(&am)
+        cache.free_origin(&o)
+        index.free_entry(&entry)
+        return blank, fail.ErrReported
+    }
+    if entry.hash.len > 0 && am.hash != entry.hash {
+        io.eprintln("jog-build get: archive content hash does not match the index entry")
+        cache.free_manifest(&am)
+        cache.free_origin(&o)
+        index.free_entry(&entry)
+        return blank, fail.ErrReported
+    }
+    cache.free_manifest(&am)
+    val req_err = fetch_requires(index_root, cache_root, entry)
+    index.free_entry(&entry)
+    if req_err != null {
+        cache.free_origin(&o)
+        return blank, req_err
+    }
+    return o, null
+}
+
+/**
+ * When version is empty, pick the last (highest sorted) listed version.
+ */
+fn resolve_version(index_root: str, module: str, version: str): (str, error?) with (a: mem.Allocator) {
+    if version.len > 0 {
+        return fs.copy_str(version), null
+    }
+    var versions = index.list_versions(index_root, module)
+    if versions.len == 0 {
+        versions.free()
+        return "", errors.ErrNotFound
+    }
+    val last = fs.copy_str(versions.get(versions.len - 1))
+    var k: usize = 0
+    for k < versions.len {
+        fs.free_str(versions.get(k))
+        k = k + 1
+    }
+    versions.free()
+    return last, null
+}
+
+/**
+ * For each version require in the root manifest that is missing from the
+ * cache, fetch it from the index. Called from cli before resolve so
+ * resolve stays free of an index import cycle.
+ */
+fn prefetch_root(mod_dir: str, index_root: str, cache_root: str): error? with (a: mem.Allocator) {
+    if index_root.len == 0 || cache_root.len == 0 {
+        return null
+    }
+    val path = fs.join(mod_dir, "jog.mod")
+    var (data, err) = fs.read_all(path)
+    fs.free_str(path)
+    if err != null {
+        return null
+    }
+    val src: str = data
+    var (man, perr, pok) = manifest.parse(src)
+    if data.len > 0 {
+        a.free(data)
+    }
+    if !pok {
+        return null
+    }
+    var i: usize = 0
+    var failed = false
+    for i < man.requires.len {
+        if failed {
+            break
+        }
+        val r = man.requires.get(i)
+        if !r.is_path && !r.spec.ends_with(".jogz") {
+            if !cache.has(cache_root, r.module, r.spec) {
+                var (origin, ferr) = fetch_version(index_root, cache_root, r.module, r.spec)
+                if ferr == null {
+                    cache.free_origin(&origin)
+                } else if ferr != errors.ErrNotFound {
+                    failed = true
+                }
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < man.test_requires.len {
+        if failed {
+            break
+        }
+        val r = man.test_requires.get(i)
+        if !r.is_path && !r.spec.ends_with(".jogz") {
+            if !cache.has(cache_root, r.module, r.spec) {
+                var (origin, ferr) = fetch_version(index_root, cache_root, r.module, r.spec)
+                if ferr == null {
+                    cache.free_origin(&origin)
+                } else if ferr != errors.ErrNotFound {
+                    failed = true
+                }
+            }
+        }
+        i = i + 1
+    }
+    manifest.free(&man)
+    if failed {
+        return fail.ErrReported
+    }
+    return null
+}
+
+/**
+ * Append `require <module> <version>` when the root jog.mod lacks it.
+ */
+fn add_require(mod_dir: str, module: str, version: str): error? with (a: mem.Allocator) {
+    val path = fs.join(mod_dir, "jog.mod")
+    var (data, err) = fs.read_all(path)
+    if err != null {
+        fs.free_str(path)
+        io.eprintln("jog-build get: cannot read jog.mod")
+        return err
+    }
+    val src: str = data
+    var (man, perr, pok) = manifest.parse(src)
+    if !pok {
+        io.eprintln(perr.message)
+        if data.len > 0 {
+            a.free(data)
+        }
+        fs.free_str(path)
+        return fail.ErrReported
+    }
+    var i: usize = 0
+    for i < man.requires.len {
+        val r = man.requires.get(i)
+        if r.module == module {
+            if !r.is_path {
+                val ver = manifest.version_text(r.version)
+                val same = ver == version
+                fs.free_str(ver)
+                if same {
+                    manifest.free(&man)
+                    if data.len > 0 {
+                        a.free(data)
+                    }
+                    fs.free_str(path)
+                    return null
+                }
+            }
+            io.eprint("jog-build get: jog.mod already requires '")
+            io.eprint(module)
+            io.eprintln("' with a different spec")
+            manifest.free(&man)
+            if data.len > 0 {
+                a.free(data)
+            }
+            fs.free_str(path)
+            return fail.ErrReported
+        }
+        i = i + 1
+    }
+    manifest.free(&man)
+    var b = strbuilder.empty()
+    b.append(src)
+    if src.len > 0 && src.ptr[src.len - 1] != '\n' as u8 {
+        b.append("\n")
+    }
+    b.append("require ")
+    b.append(module)
+    b.append(" ")
+    b.append(version)
+    b.append("\n")
+    val body = fs.copy_str(b.str())
+    b.free()
+    if data.len > 0 {
+        a.free(data)
+    }
+    val werr = fs.write_all(path, as_bytes(body))
+    fs.free_str(body)
+    fs.free_str(path)
+    if werr != null {
+        io.eprintln("jog-build get: cannot write jog.mod")
+    }
+    return werr
+}
+
+private fn as_bytes(s: str): bytes {
+    var data = bytes()
+    if s.len == 0 {
+        return data
+    }
+    data.ptr = s.ptr as *u8
+    data.len = s.len
+    return data
+}

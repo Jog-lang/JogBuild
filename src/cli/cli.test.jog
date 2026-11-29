@@ -100,6 +100,30 @@ fn publish_accepts_index_file_and_output() with (t: testing.Testing) {
 }
 
 @test
+fn get_accepts_module_version_and_index() with (t: testing.Testing) {
+    with (mem.heap()) {
+        var args: list.List<str>
+        args.push("--index=/tmp/idx")
+        args.push("lib")
+        args.push("0.2.0")
+        var (f, ok) = parse_flags("get", args.slice_view())
+        t.expect(ok)
+        t.expect(f.index == "/tmp/idx")
+        t.expect(f.name == "lib")
+        t.expect(f.version_arg == "0.2.0")
+        args.free()
+        var file_only: list.List<str>
+        file_only.push("--file")
+        file_only.push("out/lib.jogz")
+        var (g, gok) = parse_flags("get", file_only.slice_view())
+        t.expect(gok)
+        t.expect(g.file == "out/lib.jogz")
+        t.expect(g.name.len == 0)
+        file_only.free()
+    }
+}
+
+@test
 fn deps_flags_sets_flags_only() with (t: testing.Testing) {
     with (mem.heap()) {
         var args: list.List<str>

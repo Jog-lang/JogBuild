@@ -14,9 +14,11 @@ jog test
 
 On Windows the compiler writes `out/jog-build.exe`. The tool itself builds for Windows, Linux, and macOS. `src/host` holds the `expect`/`actual` split: the compiler file name, the PATH separator, creating and deleting directories, and the default cache directory. `JOG_CACHE` wins when it is set. Otherwise the cache is `%LOCALAPPDATA%\jog\cache` on Windows, and `$XDG_CACHE_HOME/jog` or `$HOME/.cache/jog` on Linux and macOS.
 
-The commands are `init`, `build`, `run`, `test`, `pack`, `publish`, `deps`, and `help`. The eleven milestones in JogDocs `projects/JogBuild/Checks.md` are done. The two Throughout boxes there are still open.
+The commands are `init`, `build`, `run`, `test`, `pack`, `publish`, `get`, `deps`, and `help`. The eleven milestones in JogDocs `projects/JogBuild/Checks.md` are done. The two Throughout boxes there are still open.
 
-**`publish` / package index:** `jog-build publish [--index dir] [--file archive.jogz]` packs a library (unless `--file`) and writes `<index>/mod/<module>/<version>/{entry,<name>-<version>.jogz}` plus a sorted `versions` list. Index root is `--index` or `JOG_INDEX`. Same version with a different content hash is rejected; the same hash is idempotent. Layout and `entry` fields are in JogDocs `design/Packages.md` ("Package index"). `jog-build get` (fetch) consumes the same tree.
+**`publish` / package index:** `jog-build publish [--index dir] [--file archive.jogz]` packs a library (unless `--file`) and writes `<index>/mod/<module>/<version>/{entry,<name>-<version>.jogz}` plus a sorted `versions` list. Index root is `--index` or `JOG_INDEX`. Same version with a different content hash is rejected; the same hash is idempotent. Layout and `entry` fields are in JogDocs `design/Packages.md` ("Package index").
+
+**`get` / cache fetch:** `jog-build get [--index dir] <module> [<version>]` (or `get --file archive.jogz`) copies into `<cache>/dl/`, unpacks into `mod/`, records an origin for the lock `remote` kind (`lock 2` with content + archive hashes), and appends a `require` line. With `JOG_INDEX` set, other commands prefetch missing version requires before resolve.
 
 **`libdir` / `jog.local.mod`:** `jog.mod` may list portable `libdir` / `libdir.<windows|linux|macos>` search paths. Machine-local paths go in a gitignored `jog.local.mod` next to the root (same `libdir` syntax only). Repeatable `--libdir <dir>` and `JOG_LIBDIRS` (':' on POSIX, ';' on Windows) add more. `jog-build` merges them and passes each as `--libdir` to `jog` on `build` / `run` / `test`.
 

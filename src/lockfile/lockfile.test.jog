@@ -16,7 +16,14 @@ private fn entry(module: str, version: str, source: str, location: str, hash: st
     e.source = source
     e.location = location
     e.hash = hash
+    e.archive_hash = ""
     e.is_test = false
+    return e
+}
+
+private fn remote_entry(module: str, version: str, location: str, hash: str, archive_hash: str): Entry {
+    var e = entry(module, version, "remote", location, hash)
+    e.archive_hash = archive_hash
     return e
 }
 
@@ -61,6 +68,18 @@ fn format_sorts_like_the_spec() with (t: testing.Testing) {
         t.expectEq(with_test, want_test)
         val slashed = slash_spec("..\\vendor\\mathx-1.2.0.jogz")
         t.expectEq(slashed, "../vendor/mathx-1.2.0.jogz")
+        var remotes: list.List<Entry>
+        remotes.push(remote_entry("lib", "0.2.0", "/idx/mod/lib/0.2.0/lib-0.2.0.jogz", "sha256:aaaa", "sha256:bbbb"))
+        val remote_body = format(remotes.slice_view())
+        val want_remote = "# jog.lock: written by jog-build, do not edit\nlock 2\ndep lib 0.2.0 remote /idx/mod/lib/0.2.0/lib-0.2.0.jogz sha256:aaaa sha256:bbbb\n"
+        t.expectEq(remote_body, want_remote)
+        var (parsed_r, rok) = parse(remote_body)
+        t.expect(rok)
+        t.expect(parsed_r.len == 1)
+        if parsed_r.len == 1 {
+            t.expect(parsed_r.get(0).source == "remote")
+            t.expect(parsed_r.get(0).archive_hash == "sha256:bbbb")
+        }
     }
     ar.release()
 }

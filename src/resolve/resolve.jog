@@ -25,6 +25,7 @@ enum Source {
     Path
     Archive
     Cache
+    Remote
 }
 
 struct Node {
@@ -34,6 +35,7 @@ struct Node {
     spec: str
     dir: str
     hash: str
+    archive_hash: str
     has_version: bool
     is_test: bool
     requires: list.List<str>
@@ -60,6 +62,7 @@ private struct Work {
     color: u8
     source: Source
     hash: str
+    archive_hash: str
     has_version: bool
     is_test: bool
 }
@@ -69,6 +72,7 @@ private struct Walk {
     index: map.Map<str, usize>
     order: list.List<usize>
     root_name: str
+    root_dir: str
     jog_version: manifest.Version
 }
 
@@ -79,6 +83,9 @@ fn source_name(s: Source): str {
     if s is Archive {
         return "archive"
     }
+    if s is Remote {
+        return "remote"
+    }
     return "cache"
 }
 
@@ -88,7 +95,7 @@ fn missing_cache_message(name: str, spec: str): str with (a: mem.Allocator) {
     b.append(name)
     b.append("' ")
     b.append(spec)
-    b.append(" is not in the cache; fetching is not available yet; require it by the path of its .jogz")
+    b.append(" is not in the cache; no index entry to fetch it; require it by the path of its .jogz or publish it into --index / JOG_INDEX")
     val text = fs.copy_str(b.str())
     b.free()
     return text
@@ -508,7 +515,7 @@ private fn spec_before(left: str, right: str): bool {
     }
 }
 
-private fn *Walk.check_new(dir: str, req: manifest.Require, chain: list.List<str>, source: Source, file_hash: str, is_test: bool): bool with (a: mem.Allocator) {
+private fn *Walk.check_new(dir: str, req: manifest.Require, chain: list.List<str>, source: Source, file_hash: str, archive_hash: str, is_test: bool): bool with (a: mem.Allocator) {
     var (man, path, status) = read_mod(dir)
     if status == 1 {
         report_missing(req.module, dir)
@@ -557,6 +564,7 @@ private fn *Walk.check_new(dir: str, req: manifest.Require, chain: list.List<str
     w.color = color_gray
     w.source = source
     w.hash = fs.copy_str(file_hash)
+    w.archive_hash = fs.copy_str(archive_hash)
     w.has_version = man.has_version
     w.is_test = is_test
     val idx = self.works.len
@@ -575,7 +583,7 @@ private fn *Walk.check_new(dir: str, req: manifest.Require, chain: list.List<str
     return true
 }
 
-private fn *Walk.consider(req: manifest.Require, dir: str, parent: list.List<str>, source: Source, file_hash: str, is_test: bool): bool with (a: mem.Allocator) {
+private fn *Walk.consider(req: manifest.Require, dir: str, parent: list.List<str>, source: Source, file_hash: str, archive_hash: str, is_test: bool): bool with (a: mem.Allocator) {
     var existing: usize = 0
     if self.index.get(req.module, map.fnv1a(req.module), &existing) {
         val w = self.works.get(existing)
@@ -632,7 +640,7 @@ private fn *Walk.consider(req: manifest.Require, dir: str, parent: list.List<str
         return false
     }
     val chain = copy_chain(parent, req.module)
-    return self.check_new(dir, req, chain, source, file_hash, is_test)
+    return self.check_new(dir, req, chain, source, file_hash, archive_hash, is_test)
 }
 
 private fn *Walk.visit_archive(req: manifest.Require, from_dir: str, parent: list.List<str>, is_test: bool): bool with (a: mem.Allocator) {
@@ -668,7 +676,7 @@ private fn *Walk.visit_archive(req: manifest.Require, from_dir: str, parent: lis
     cache.free_manifest(&am)
     fs.free_str(ver)
     fs.free_str(root)
-    val ok = self.consider(req, dir, parent, Source.Archive, file_hash, is_test)
+    val ok = self.consider(req, dir, parent, Source.Archive, file_hash, "", is_test)
     fs.free_str(dir)
     fs.free_str(file_hash)
     return ok
@@ -698,10 +706,22 @@ private fn *Walk.visit_version(req: manifest.Require, parent: list.List<str>, is
     val dir = cache.src_dir(root, req.module, req.spec)
     val file_hash = fs.copy_str(am.hash)
     cache.free_manifest(&am)
-    fs.free_str(root)
-    val ok = self.consider(req, dir, parent, Source.Cache, file_hash, is_test)
+    var source = Source.Cache
+    var archive_hash: str = ""
+    var (origin, has_origin) = cache.read_origin(root, req.module, req.spec)
+    var remote_req = req
+    if has_origin {
+        source = Source.Remote
+        remote_req.spec = origin.url
+        archive_hash = origin.archive_hash
+    }
+    val ok = self.consider(remote_req, dir, parent, source, file_hash, archive_hash, is_test)
+    if has_origin {
+        cache.free_origin(&origin)
+    }
     fs.free_str(dir)
     fs.free_str(file_hash)
+    fs.free_str(root)
     return ok
 }
 
@@ -713,7 +733,7 @@ private fn *Walk.visit(req: manifest.Require, from_dir: str, parent: list.List<s
         return self.visit_version(req, parent, is_test)
     }
     val dir = absolute(from_dir, req.spec)
-    val ok = self.consider(req, dir, parent, Source.Path, "", is_test)
+    val ok = self.consider(req, dir, parent, Source.Path, "", "", is_test)
     fs.free_str(dir)
     return ok
 }
@@ -758,6 +778,7 @@ private fn node_from(w: Work): Node with (a: mem.Allocator) {
     n.spec = fs.copy_str(w.spec)
     n.dir = fs.copy_str(w.dir)
     n.hash = fs.copy_str(w.hash)
+    n.archive_hash = fs.copy_str(w.archive_hash)
     n.has_version = w.has_version
     n.is_test = w.is_test
     var i: usize = 0
@@ -812,6 +833,7 @@ fn resolve(root_dir: str, jog_version: manifest.Version, include_test: bool): (G
     g.root = man
     var walk: Walk
     walk.root_name = man.module
+    walk.root_dir = root
     walk.jog_version = jog_version
     var chain: list.List<str>
     chain.push(fs.copy_str(man.module))
@@ -858,6 +880,7 @@ fn free(g: *Graph) with (a: mem.Allocator) {
         fs.free_str(n.spec)
         fs.free_str(n.dir)
         fs.free_str(n.hash)
+        fs.free_str(n.archive_hash)
         fs.free_str(n.version.major)
         fs.free_str(n.version.minor)
         fs.free_str(n.version.patch)
