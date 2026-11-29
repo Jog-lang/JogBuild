@@ -15,6 +15,7 @@ import std.io
 import std.list
 import std.mem
 import std.os
+import std.proc
 import std.strbuilder
 
 import src.compiler
@@ -507,6 +508,26 @@ private fn load(): (Loaded, error?) with (a: mem.Allocator) {
     return loaded, null
 }
 
+private fn jog_supports_object(jog: str): bool with (a: mem.Allocator) {
+    var args: list.List<str>
+    defer args.free()
+    args.push(jog)
+    args.push("version")
+    var (out, err) = proc.run(args.items())
+    defer proc.free_output(out)
+    if err != null {
+        return false
+    }
+    val ver_text: str = out.stdout
+    // JogCompiler v2 prints e.g. "jog 0.2.13-v2 (...)"
+    val (_, v2) = ver_text.index_of("-v2")
+    if v2 {
+        return true
+    }
+    val (_, zig) = ver_text.index_of("(zig")
+    return zig
+}
+
 private fn jog_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str): list.List<str> with (a: mem.Allocator) {
     var mods = compiler.module_flags(g, include_test)
     var libs = compiler.libdir_flags(g, include_test, cli_dirs, build_target)
@@ -519,6 +540,24 @@ private fn jog_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, buil
     return mods
 }
 
+// Like jog_flags, and when the compiler is v2, also append --object for
+// matching obj/<os>-x64>/ archives in the graph (JOG-237). Seed ignores
+// this path so pack/check against 0.0.1 stays green.
+private fn jog_flags_with_objects(jog: str, g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str): list.List<str> with (a: mem.Allocator) {
+    var mods = jog_flags(g, include_test, cli_dirs, build_target)
+    if !jog_supports_object(jog) {
+        return mods
+    }
+    var objs = compiler.object_flags(g, include_test)
+    var i: usize = 0
+    for i < objs.len {
+        mods.push(objs.get(i))
+        i = i + 1
+    }
+    objs.free()
+    return mods
+}
+
 private fn build_in(f: Flags): i32 with (a: mem.Allocator) {
     var (loaded, ok) = load()
     if ok != null {
@@ -527,7 +566,7 @@ private fn build_in(f: Flags): i32 with (a: mem.Allocator) {
     if !write_lock(loaded.root, loaded.graph) {
         return 1
     }
-    var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), f.target)
+    var mods = jog_flags_with_objects(loaded.jog, loaded.graph, false, f.libdirs.slice_view(), f.target)
     var extra: list.List<str>
     var sub = "build"
     if loaded.graph.root.library {
@@ -574,7 +613,7 @@ private fn run_in(f: Flags, args: []str): i32 with (a: mem.Allocator) {
     if !write_lock(loaded.root, loaded.graph) {
         return 1
     }
-    var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), f.target)
+    var mods = jog_flags_with_objects(loaded.jog, loaded.graph, false, f.libdirs.slice_view(), f.target)
     // Fallback when rpath is missing: prepend libdirs to the loader env
     // for jog and the program it execs.
     var loader_dirs: list.List<str>

@@ -1,19 +1,22 @@
 // Package src.pack: builds out/<name>-<version>.jogz from a library
 // module. The layout is notes/Packages.md, "Layout": a "manifest" entry
-// first, then src/<file> for every shipped file. Milestone 8 of
+// first, then src/<file> for every shipped file, and optional
+// obj/<target>/ precompiled objects (JOG-237). Milestone 8 of
 // notes/Plan.md.
 //
 // Steps (notes/Packages.md, "V1 commands", pack):
 // 1. The module is kind library and has an explicit version line.
 // 2. Resolve, and run jog check with the --module flags.
-// 3. Collect files under the module root, skipping: out/, any file or
-//    folder whose name starts with ".", jog.lock, *.test.jog, and any
-//    subfolder that has its own jog.mod.
+// 3. Collect files under the module root, skipping: out/, obj/ (packed
+//    separately), any file or folder whose name starts with ".",
+//    jog.lock, *.test.jog, and any subfolder that has its own jog.mod.
 // 4. src/jog.mod is jog.mod with every path require rewritten to
 //    "require <module> <version>", the version from that dependency's
 //    own jog.mod (or archive manifest). Every other line is copied.
-// 5. Compute the content hash over src/, write the manifest entry,
-//    write the zip, print the path and the hash.
+// 5. Compute the content hash over src/ only. If obj/<target>/ trees
+//    exist, pack them as obj/<target>/... and write one target line
+//    per folder in the archive manifest.
+// 6. Write the zip (manifest first, then entries in name byte order).
 
 import std.fs
 import std.io
@@ -165,6 +168,11 @@ private fn walk(dir: str, prefix: str, c: *Collected): bool with (a: mem.Allocat
             i = i + 1
             continue
         }
+        // obj/<target>/ is packed separately; never under src/.
+        if prefix.len == 0 && name == "obj" {
+            i = i + 1
+            continue
+        }
         val child = fs.join(dir, name)
         var (sub, is_dir) = fs.list(child)
         if is_dir {
@@ -209,6 +217,81 @@ fn collect(root_dir: str): (Collected, bool) with (a: mem.Allocator) {
         sort_collected(&c)
     }
     return c, ok
+}
+
+// Collect obj/<target>/... files. Target names are the first folder under
+// obj/ (e.g. linux-x64, or linux-x64-release for a later config). Empty
+// when the module has no obj/ tree. Names are full zip paths.
+fn collect_obj(root_dir: str): (Collected, list.List<str>, bool) with (a: mem.Allocator) {
+    var c: Collected
+    var targets: list.List<str>
+    val obj_root = fs.join(root_dir, "obj")
+    var (top, is_dir) = fs.list(obj_root)
+    if !is_dir {
+        fs.free_names(&top)
+        fs.free_str(obj_root)
+        return c, targets, true
+    }
+    var i: usize = 0
+    var failed = false
+    for i < top.len {
+        if failed {
+            break
+        }
+        val name = top.get(i)
+        if name.starts_with(".") {
+            i = i + 1
+            continue
+        }
+        val child = fs.join(obj_root, name)
+        var (sub, child_dir) = fs.list(child)
+        fs.free_names(&sub)
+        if !child_dir {
+            // Only directories under obj/ become targets; ignore loose files.
+            fs.free_str(child)
+            i = i + 1
+            continue
+        }
+        targets.push(fs.copy_str(name))
+        val prefix = rel_join("obj", name)
+        if !walk(child, prefix, &c) {
+            failed = true
+        }
+        fs.free_str(prefix)
+        fs.free_str(child)
+        i = i + 1
+    }
+    fs.free_names(&top)
+    fs.free_str(obj_root)
+    if failed {
+        return c, targets, false
+    }
+    // Sort target names for stable manifest lines.
+    var ti: usize = 1
+    for ti < targets.len {
+        val key = targets.get(ti)
+        var j = ti
+        for j > 0 {
+            if !name_before(key, targets.get(j - 1)) {
+                break
+            }
+            targets.set(j, targets.get(j - 1))
+            j = j - 1
+        }
+        targets.set(j, key)
+        ti = ti + 1
+    }
+    sort_collected(&c)
+    return c, targets, true
+}
+
+private fn free_targets(targets: *list.List<str>) with (a: mem.Allocator) {
+    var i: usize = 0
+    for i < targets.len {
+        fs.free_str(targets.get(i))
+        i = i + 1
+    }
+    targets.free()
 }
 
 private fn line_directive_start(line: str): usize {
@@ -342,7 +425,7 @@ fn rewrite_jog_mod(src: str, g: resolve.Graph): (str, bool) with (a: mem.Allocat
     return out, true
 }
 
-fn archive_manifest(m: manifest.Manifest, g: resolve.Graph, sum: str): (str, bool) with (a: mem.Allocator) {
+fn archive_manifest(m: manifest.Manifest, g: resolve.Graph, sum: str, targets: list.List<str>): (str, bool) with (a: mem.Allocator) {
     var b = strbuilder.empty()
     b.append("archive 1\n")
     b.append("module ")
@@ -393,12 +476,55 @@ fn archive_manifest(m: manifest.Manifest, g: resolve.Graph, sum: str): (str, boo
         b.append("\n")
         i = i + 1
     }
+    // One target line per obj/<target>/ folder (Packages.md).
+    i = 0
+    for i < targets.len {
+        b.append("target ")
+        b.append(targets.get(i))
+        b.append("\n")
+        i = i + 1
+    }
     b.append("hash ")
     b.append(sum)
     b.append("\n")
     val out = fs.copy_str(b.str())
     b.free()
     return out, true
+}
+
+// Merge src/ and obj/ entries in zip name byte order after the manifest.
+private fn push_sorted_entries(ents: *list.List<zip.Entry>, names: *list.List<str>, src: Collected, obj: Collected) with (a: mem.Allocator) {
+    var si: usize = 0
+    var oi: usize = 0
+    for si < src.names.len || oi < obj.names.len {
+        var take_obj = false
+        if si >= src.names.len {
+            take_obj = true
+        } else if oi < obj.names.len {
+            val sname = src_name(src.names.get(si))
+            // obj names are already full zip paths; compare then free the temp.
+            if name_before(obj.names.get(oi), sname) {
+                take_obj = true
+            }
+            fs.free_str(sname)
+        }
+        if take_obj {
+            names.push(fs.copy_str(obj.names.get(oi)))
+            var e: zip.Entry
+            e.name = names.get(names.len - 1)
+            e.data = obj.data.get(oi)
+            ents.push(e)
+            oi = oi + 1
+        } else {
+            val ename = src_name(src.names.get(si))
+            names.push(ename)
+            var e: zip.Entry
+            e.name = ename
+            e.data = src.data.get(si)
+            ents.push(e)
+            si = si + 1
+        }
+    }
 }
 
 private fn hash_collected(c: *Collected): str with (a: mem.Allocator) {
@@ -478,12 +604,21 @@ fn pack(root_dir: str, output: str, g: resolve.Graph): (str, str, error?) with (
         free_collected(&c)
         return "", "", fail.ErrReported
     }
+    var (obj, targets, ook) = collect_obj(root_dir)
+    if !ook {
+        free_collected(&c)
+        free_collected(&obj)
+        free_targets(&targets)
+        return "", "", fail.ErrReported
+    }
     val mod_path = fs.join(root_dir, "jog.mod")
     var (mod_bytes, err) = fs.read_all(mod_path)
     fs.free_str(mod_path)
     if err != null {
         io.eprintln("jog-build pack: cannot read jog.mod")
         free_collected(&c)
+        free_collected(&obj)
+        free_targets(&targets)
         return "", "", err
     }
     val mod_src: str = mod_bytes
@@ -492,19 +627,26 @@ fn pack(root_dir: str, output: str, g: resolve.Graph): (str, str, error?) with (
     if !rok {
         fs.free_str(rewritten)
         free_collected(&c)
+        free_collected(&obj)
+        free_targets(&targets)
         return "", "", fail.ErrReported
     }
     if !take_rewritten(&c, rewritten) {
         fs.free_str(rewritten)
         free_collected(&c)
+        free_collected(&obj)
+        free_targets(&targets)
         return "", "", fail.ErrReported
     }
+    // Content hash is src/ only (Packages.md); obj/ does not change it.
     val sum = hash_collected(&c)
-    var (man, aok) = archive_manifest(g.root, g, sum)
+    var (man, aok) = archive_manifest(g.root, g, sum, targets)
     if !aok {
         fs.free_str(man)
         fs.free_str(sum)
         free_collected(&c)
+        free_collected(&obj)
+        free_targets(&targets)
         return "", "", fail.ErrReported
     }
     var names: list.List<str>
@@ -513,16 +655,7 @@ fn pack(root_dir: str, output: str, g: resolve.Graph): (str, str, error?) with (
     first.name = "manifest"
     first.data = as_bytes(man)
     ents.push(first)
-    var i: usize = 0
-    for i < c.names.len {
-        val ename = src_name(c.names.get(i))
-        names.push(ename)
-        var e: zip.Entry
-        e.name = ename
-        e.data = c.data.get(i)
-        ents.push(e)
-        i = i + 1
-    }
+    push_sorted_entries(&ents, &names, c, obj)
     val arc = zip.write(ents.slice_view())
     val path = output_path(root_dir, output, g.root)
     val parent = parent_of(path)
@@ -540,6 +673,8 @@ fn pack(root_dir: str, output: str, g: resolve.Graph): (str, str, error?) with (
     ents.free()
     fs.free_str(man)
     free_collected(&c)
+    free_collected(&obj)
+    free_targets(&targets)
     if write_err != null {
         io.eprint("jog-build pack: cannot write ")
         io.eprintln(path)
