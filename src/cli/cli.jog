@@ -19,6 +19,7 @@ import std.strbuilder
 
 import src.compiler
 import src.host
+import src.index
 import src.lockfile
 import src.manifest
 import src.pack
@@ -37,6 +38,8 @@ struct Flags {
     include_test: bool
     libdirs: list.List<str>
     name: str
+    index: str
+    file: str
     rest: i64
 }
 
@@ -60,6 +63,8 @@ fn usage(to_err: bool) {
     say(to_err, "  jog-build test [--all] [--libdir dir]...         resolve with require.test, write jog.lock, run jog test")
     say(to_err, "                                                   --all is accepted and ignored (root already loads all tests)")
     say(to_err, "  jog-build pack [-o file]                         write out/<name>-<version>.jogz (library only)")
+    say(to_err, "  jog-build publish [--index dir] [--file archive.jogz] [-o file]")
+    say(to_err, "                                                   pack (unless --file) and write into a package index")
     say(to_err, "  jog-build deps [--flags] [--test]                resolve, write jog.lock, and list the modules")
     say(to_err, "  jog-build deps --flags                           print only production --module arguments for jog")
     say(to_err, "  jog-build deps --flags --test                    include require.test --module mappings")
@@ -67,6 +72,7 @@ fn usage(to_err: bool) {
     say(to_err, "")
     say(to_err, "The compiler is $JOG when it is set, and jog on PATH otherwise.")
     say(to_err, "C library search paths: jog.mod libdir, gitignored jog.local.mod, --libdir, and JOG_LIBDIRS.")
+    say(to_err, "Package index: --index or JOG_INDEX (local directory; see design/Packages.md).")
 }
 
 private fn not_yet(command: str): i32 {
@@ -80,7 +86,7 @@ private fn known(command: str): bool {
     if command == "init" || command == "build" || command == "run" {
         return true
     }
-    if command == "test" || command == "pack" || command == "deps" {
+    if command == "test" || command == "pack" || command == "deps" || command == "publish" {
         return true
     }
     return false
@@ -235,6 +241,48 @@ private fn apply_long(command: str, f: *Flags, arg: str, args: []str, i: usize):
         // Values are copied in collect_libdirs after a successful parse.
         return true, next
     }
+    if arg == "--index" || arg.starts_with("--index=") {
+        if command != "publish" || f.index.len != 0 {
+            return false, 0
+        }
+        var value: str = ""
+        var next = i + 1
+        if arg.starts_with("--index=") {
+            value = text.slice(arg, 8, arg.len)
+        } else {
+            if i + 1 >= args.len {
+                return false, 0
+            }
+            value = args[i + 1]
+            next = i + 2
+        }
+        if value.len == 0 {
+            return false, 0
+        }
+        f.index = value
+        return true, next
+    }
+    if arg == "--file" || arg.starts_with("--file=") {
+        if command != "publish" || f.file.len != 0 {
+            return false, 0
+        }
+        var value: str = ""
+        var next = i + 1
+        if arg.starts_with("--file=") {
+            value = text.slice(arg, 7, arg.len)
+        } else {
+            if i + 1 >= args.len {
+                return false, 0
+            }
+            value = args[i + 1]
+            next = i + 2
+        }
+        if value.len == 0 {
+            return false, 0
+        }
+        f.file = value
+        return true, next
+    }
     if arg == "--target" || arg.starts_with("--target=") {
         if command != "build" && command != "run" {
             return false, 0
@@ -264,7 +312,7 @@ private fn apply_long(command: str, f: *Flags, arg: str, args: []str, i: usize):
 
 private fn apply_short(command: str, f: *Flags, arg: str, args: []str, i: usize): (bool, usize) {
     if arg == "-o" {
-        if command != "build" && command != "pack" {
+        if command != "build" && command != "pack" && command != "publish" {
             return false, 0
         }
         if f.output.len != 0 {
@@ -640,6 +688,87 @@ fn cmd_pack(f: Flags): i32 with (a: mem.Allocator) {
     return code
 }
 
+private fn resolve_index_root(f: Flags): (str, bool) with (a: mem.Allocator) {
+    if f.index.len > 0 {
+        return fs.copy_str(f.index), true
+    }
+    val env = index.root()
+    if env.len > 0 {
+        return env, true
+    }
+    io.eprintln("jog-build publish: pass --index <dir> or set JOG_INDEX")
+    return "", false
+}
+
+private fn publish_in(f: Flags): i32 with (a: mem.Allocator) {
+    var (index_root, iok) = resolve_index_root(f)
+    if !iok {
+        return 1
+    }
+    var jogz: str = ""
+    var owned_jogz = false
+    if f.file.len > 0 {
+        jogz = f.file
+    } else {
+        var (loaded, ok) = load()
+        if ok != null {
+            return 1
+        }
+        if !write_lock(loaded.root, loaded.graph) {
+            return 1
+        }
+        if !loaded.graph.root.library {
+            io.eprint("jog-build publish: module '")
+            io.eprint(loaded.graph.root.module)
+            io.eprintln("' is not a library")
+            return 1
+        }
+        if !loaded.graph.root.has_version {
+            io.eprint("jog-build publish: module '")
+            io.eprint(loaded.graph.root.module)
+            io.eprintln("' has no version")
+            return 1
+        }
+        var mods = jog_flags(loaded.graph, false, f.libdirs.slice_view(), "")
+        var extra: list.List<str>
+        var argv = compiler.command(loaded.jog, "check", loaded.root, mods.slice_view(), extra.slice_view())
+        val code = compiler.run_jog(argv.slice_view())
+        if code != 0 {
+            return code
+        }
+        var (path, sum, pok) = pack.pack(loaded.root, f.output, loaded.graph)
+        if pok != null {
+            return 1
+        }
+        fs.free_str(sum)
+        jogz = path
+        owned_jogz = true
+    }
+    var (dest, hash, perr) = index.publish_file(index_root, jogz)
+    if owned_jogz {
+        fs.free_str(jogz)
+    }
+    fs.free_str(index_root)
+    if perr != null {
+        return 1
+    }
+    io.println(dest)
+    io.println(hash)
+    fs.free_str(dest)
+    fs.free_str(hash)
+    return 0
+}
+
+fn cmd_publish(f: Flags): i32 with (a: mem.Allocator) {
+    var ar = arena.init(0)
+    var code: i32 = 1
+    with (&ar) {
+        code = publish_in(f)
+    }
+    ar.release()
+    return code
+}
+
 private fn deps_in(f: Flags): i32 with (a: mem.Allocator) {
     var (loaded, ok) = load()
     if ok != null {
@@ -733,6 +862,9 @@ private fn dispatch(args: []str): i32 with (a: mem.Allocator) {
     }
     if command == "pack" {
         return cmd_pack(f)
+    }
+    if command == "publish" {
+        return cmd_publish(f)
     }
     return cmd_deps(f)
 }
