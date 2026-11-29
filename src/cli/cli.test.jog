@@ -143,6 +143,31 @@ fn build_accepts_libdir() with (t: testing.Testing) {
 }
 
 @test
+fn build_accepts_config() with (t: testing.Testing) {
+    with (mem.heap()) {
+        var args: list.List<str>
+        args.push("--config")
+        args.push("debug")
+        var (f, ok) = parse_flags("build", args.slice_view())
+        t.expect(ok)
+        t.expect(f.config == "debug")
+        args.free()
+        var eq: list.List<str>
+        eq.push("--config=release")
+        var (g, gok) = parse_flags("run", eq.slice_view())
+        t.expect(gok)
+        t.expect(g.config == "release")
+        eq.free()
+        var bad: list.List<str>
+        bad.push("--config")
+        bad.push("not-an-ident")
+        var (h, hok) = parse_flags("test", bad.slice_view())
+        t.expect(!hok)
+        bad.free()
+    }
+}
+
+@test
 fn init_accepts_lib_and_name() with (t: testing.Testing) {
     with (mem.heap()) {
         var args: list.List<str>

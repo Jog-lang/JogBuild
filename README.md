@@ -20,6 +20,8 @@ The commands are `init`, `build`, `run`, `test`, `pack`, `publish`, `deps`, and 
 
 **`libdir` / `jog.local.mod`:** `jog.mod` may list portable `libdir` / `libdir.<windows|linux|macos>` search paths. Machine-local paths go in a gitignored `jog.local.mod` next to the root (same `libdir` syntax only). Repeatable `--libdir <dir>` and `JOG_LIBDIRS` (':' on POSIX, ';' on Windows) add more. `jog-build` merges them and passes each as `--libdir` to `jog` on `build` / `run` / `test`.
 
+**`config` / `--config`:** `config debug release` declares build configurations. `link.<config>` and `libdir.<config>` use the same selector shape as `link.windows`. `jog-build build|run|test|deps --config debug` keeps matching `libdir.debug` lines when merging `--libdir`. Without `--config`, config-suffixed libdirs are omitted. Fixture: `testdata/config/app/`.
+
 **`require.test`:** test-only dependencies. `jog-build test` resolves them and maps `--module`; `build` / `run` / `pack` / default `deps` do not. `deps --flags --test` includes them for a `*.test.jog` buffer. `jog.lock` records them as `dep.test` whenever the root lists any. `test --all` is accepted and ignored (the absolute root already loads every root `*.test.jog`). Fixture: `testdata/require-test/app/`.
 
 String copies and slices go through `std.fs` and `std.text`. The current directory is `fs.cwd`. Looking up the compiler uses `fs.exists`. PATH is split in `src/compiler`, on `;` and `jog.exe` for Windows, and on `:` and `jog` for Linux and macOS.

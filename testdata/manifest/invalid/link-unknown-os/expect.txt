@@ -1,1 +1,1 @@
-jog.mod:2:6: error: jog.mod: unknown target 'freebsd'; expected windows, linux, or macos
+jog.mod:2:6: error: jog.mod: unknown target 'freebsd'; expected windows, linux, macos, or emscripten

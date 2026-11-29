@@ -105,6 +105,9 @@ fn same(a: Manifest, b: Manifest): bool {
     if a.library != b.library || a.has_jog != b.has_jog || a.has_targets != b.has_targets {
         return false
     }
+    if a.has_configs != b.has_configs {
+        return false
+    }
     if !version_eq(a.version, b.version) || !version_eq(a.jog, b.jog) {
         return false
     }
@@ -114,7 +117,7 @@ fn same(a: Manifest, b: Manifest): bool {
     if a.exports.len != b.exports.len || a.links.len != b.links.len || a.libdirs.len != b.libdirs.len {
         return false
     }
-    if a.targets.len != b.targets.len {
+    if a.targets.len != b.targets.len || a.configs.len != b.configs.len {
         return false
     }
     var i: usize = 0
@@ -142,7 +145,7 @@ fn same(a: Manifest, b: Manifest): bool {
     for i < a.links.len {
         val x = a.links.get(i)
         val y = b.links.get(i)
-        if x.lib != y.lib || x.target != y.target {
+        if x.lib != y.lib || x.target != y.target || x.config != y.config {
             return false
         }
         i = i + 1
@@ -151,7 +154,7 @@ fn same(a: Manifest, b: Manifest): bool {
     for i < a.libdirs.len {
         val x = a.libdirs.get(i)
         val y = b.libdirs.get(i)
-        if x.path != y.path || x.target != y.target {
+        if x.path != y.path || x.target != y.target || x.config != y.config {
             return false
         }
         i = i + 1
@@ -159,6 +162,13 @@ fn same(a: Manifest, b: Manifest): bool {
     i = 0
     for i < a.targets.len {
         if a.targets.get(i) != b.targets.get(i) {
+            return false
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < a.configs.len {
+        if a.configs.get(i) != b.configs.get(i) {
             return false
         }
         i = i + 1
@@ -212,6 +222,21 @@ fn spot(m: Manifest, name: str) with (t: testing.Testing) {
         t.expect(m.targets.get(1) == "linux")
         t.expect(m.targets.get(2) == "macos")
         t.expect(m.targets.get(3) == "wasm")
+    }
+    if name == "config.mod" {
+        t.expect(m.has_configs)
+        t.expect(m.configs.len == 2)
+        t.expect(m.configs.get(0) == "debug")
+        t.expect(m.configs.get(1) == "release")
+        t.expect(m.links.len == 3)
+        t.expect(m.links.get(0).config.len == 0)
+        t.expect(m.links.get(1).config == "debug")
+        t.expect(m.links.get(1).lib == "debuglib")
+        t.expect(m.links.get(2).config == "release")
+        t.expect(m.libdirs.len == 3)
+        t.expect(m.libdirs.get(1).config == "debug")
+        t.expect(m.libdirs.get(1).path == "./lib-debug")
+        t.expect(m.libdirs.get(2).config == "release")
     }
 }
 
@@ -367,6 +392,75 @@ fn semver_precedence() with (t: testing.Testing) {
     t.expect(ok)
     t.expect(huge.major.len == 20)
     t.expect(huge.major == "99999999999999999999")
+}
+
+@test
+fn libdir_matches_respects_config() with (t: testing.Testing) {
+    var plain: Libdir
+    plain.path = "./common"
+    plain.target = ""
+    plain.config = ""
+    var debug_dir: Libdir
+    debug_dir.path = "./debug"
+    debug_dir.target = ""
+    debug_dir.config = "debug"
+    var release_dir: Libdir
+    release_dir.path = "./release"
+    release_dir.target = ""
+    release_dir.config = "release"
+    t.expect(libdir_matches(plain, "linux", "", ""))
+    t.expect(!libdir_matches(debug_dir, "linux", "", ""))
+    t.expect(libdir_matches(debug_dir, "linux", "", "debug"))
+    t.expect(!libdir_matches(release_dir, "linux", "", "debug"))
+    t.expect(libdir_matches(release_dir, "linux", "", "release"))
+    var linux_only: Libdir
+    linux_only.path = "./linux"
+    linux_only.target = "linux"
+    linux_only.config = ""
+    t.expect(libdir_matches(linux_only, "linux", "", "debug"))
+    t.expect(!libdir_matches(linux_only, "windows", "", "debug"))
+}
+
+@test
+fn config_fixture_selects_libdirs() with (t: testing.Testing) {
+    var ar = arena.init(0)
+    with (&ar) {
+        val root = repo_root()
+        val path = fs.join(root, "testdata/config/app/jog.mod")
+        var (data, err) = fs.read_all(path)
+        t.expect(err == null)
+        val body: str = data
+        var (m, perr, ok) = parse(body)
+        t.expect(ok)
+        t.expect(m.has_configs)
+        t.expect(m.configs.get(0) == "debug")
+        t.expect(m.libdirs.len == 3)
+        var i: usize = 0
+        var debug_hits: i64 = 0
+        var release_hits: i64 = 0
+        var plain_hits: i64 = 0
+        for i < m.libdirs.len {
+            val d = m.libdirs.get(i)
+            if libdir_matches(d, "linux", "", "debug") {
+                if d.config == "debug" || d.config.len == 0 {
+                    if d.config == "debug" {
+                        debug_hits = debug_hits + 1
+                    } else {
+                        plain_hits = plain_hits + 1
+                    }
+                }
+            }
+            if libdir_matches(d, "linux", "", "release") && d.config == "release" {
+                release_hits = release_hits + 1
+            }
+            i = i + 1
+        }
+        t.expect(plain_hits == 1)
+        t.expect(debug_hits == 1)
+        t.expect(release_hits == 1)
+        free(&m)
+    }
+    ar.release()
 }
 
 fn compiler_root(): str with (a: mem.Allocator) {
