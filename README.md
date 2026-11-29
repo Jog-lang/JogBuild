@@ -26,6 +26,8 @@ The commands are `init`, `build`, `run`, `test`, `pack`, `publish`, `get`, `deps
 
 **`require.test`:** test-only dependencies. `jog-build test` resolves them and maps `--module`; `build` / `run` / `pack` / default `deps` do not. `deps --flags --test` includes them for a `*.test.jog` buffer. `jog.lock` records them as `dep.test` whenever the root lists any. `test --all` is accepted and ignored (the absolute root already loads every root `*.test.jog`). Fixture: `testdata/require-test/app/`.
 
+**`obj/<target>/` (JOG-237 / JOG-246):** pack includes any `obj/<target>/` tree and writes `target` lines. Against a v2 `jog`, `pack` / `publish` also run `jog emit-object` into `obj/<os>-x64>/<module>.a` when the library has `@export` free functions (soft-skip otherwise). `build` / `run` forward matching objects as `--object` to v2 only.
+
 String copies and slices go through `std.fs` and `std.text`. The current directory is `fs.cwd`. Looking up the compiler uses `fs.exists`. PATH is split in `src/compiler`, on `;` and `jog.exe` for Windows, and on `:` and `jog` for Linux and macOS.
 
 `find`, `version`, `module_root`, `resolve`, `pack`, `install`, and `write_if_changed` return `error?`. A missing compiler or module root is `ErrNotFound`. A bad read or a failed process start is that error. When the tool has already printed the explanation, the result is `ErrReported` from `src.fail`, and the caller does not print it again. `manifest.parse` still returns a `ParseError` with a line and column, because `error?` has no position.

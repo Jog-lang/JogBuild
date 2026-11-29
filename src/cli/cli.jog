@@ -15,7 +15,6 @@ import std.io
 import std.list
 import std.mem
 import std.os
-import std.proc
 import std.strbuilder
 
 import src.cache
@@ -567,23 +566,7 @@ private fn load(): (Loaded, error?) with (a: mem.Allocator) {
 }
 
 private fn jog_supports_object(jog: str): bool with (a: mem.Allocator) {
-    var args: list.List<str>
-    defer args.free()
-    args.push(jog)
-    args.push("version")
-    var (out, err) = proc.run(args.items())
-    defer proc.free_output(out)
-    if err != null {
-        return false
-    }
-    val ver_text: str = out.stdout
-    // JogCompiler v2 prints e.g. "jog 0.2.13-v2 (...)"
-    val (_, v2) = ver_text.index_of("-v2")
-    if v2 {
-        return true
-    }
-    val (_, zig) = ver_text.index_of("(zig")
-    return zig
+    return compiler.supports_object(jog)
 }
 
 private fn config_ok(g: resolve.Graph, selected: str): bool {
@@ -796,6 +779,10 @@ private fn pack_in(f: Flags): i32 with (a: mem.Allocator) {
     if code != 0 {
         return code
     }
+    // JOG-246: produce obj/<target>/<module>.a from @export fns when jog is v2.
+    if !compiler.emit_library_object(loaded.jog, loaded.root, loaded.graph.root.module) {
+        return 1
+    }
     var (path, sum, pok) = pack.pack(loaded.root, f.output, loaded.graph)
     if pok != null {
         return 1
@@ -864,6 +851,9 @@ private fn publish_in(f: Flags): i32 with (a: mem.Allocator) {
         val code = compiler.run_jog(argv.slice_view())
         if code != 0 {
             return code
+        }
+        if !compiler.emit_library_object(loaded.jog, loaded.root, loaded.graph.root.module) {
+            return 1
         }
         var (path, sum, pok) = pack.pack(loaded.root, f.output, loaded.graph)
         if pok != null {
