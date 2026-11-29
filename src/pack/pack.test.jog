@@ -119,3 +119,48 @@ fn pack_top_matches_fixtures() with (t: testing.Testing) {
     }
     ar.release()
 }
+
+@test
+fn pack_includes_obj_and_target_line() with (t: testing.Testing) {
+    var ar = arena.init(0)
+    with (&ar) {
+        val root = repo_root()
+        val lib = fs.join(root, "testdata/pack/with_obj")
+        var (g, err) = resolve.resolve(lib, jog_ver(), true)
+        t.expect(err == null)
+        val dest = fs.join(root, "out/test-pack/with_obj.jogz")
+        var (path, sum, pok) = pack(lib, dest, g)
+        t.expect(pok == null)
+        t.expect(sum.starts_with("sha256:"))
+        var (arc, arc_err) = fs.read_all(path)
+        t.expect(arc_err == null)
+        var (ents, msg, rok) = zip.read(arc)
+        t.expect(rok)
+        zip.free_text(msg)
+        var saw_obj = false
+        var man = bytes()
+        var i: usize = 0
+        for i < ents.len {
+            val e = ents.get(i)
+            if e.name == "manifest" {
+                man = e.data
+            }
+            if e.name == "obj/linux-x64/pre.o" {
+                saw_obj = true
+            }
+            // obj/ must not be nested under src/
+            t.expect(!e.name.starts_with("src/obj/"))
+            i = i + 1
+        }
+        t.expect(saw_obj)
+        val man_text: str = man
+        val (_, has_target) = man_text.index_of("target linux-x64\n")
+        t.expect(has_target)
+        ents.free()
+        fs.free_str(root)
+        fs.free_str(lib)
+        fs.free_str(dest)
+        fs.free_str(path)
+    }
+    ar.release()
+}

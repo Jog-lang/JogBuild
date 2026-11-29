@@ -154,6 +154,127 @@ private fn split_env_libdirs(src: str): list.List<str> with (a: mem.Allocator) {
  * then CLI --libdir values. Relative paths are resolved against the
  * owning module directory (or left as given for CLI/env absolutes).
  */
+// Directory containing path, as a view into path. Empty when path has no slash.
+private fn parent_path(path: str): str {
+    var i = path.len
+    for i > 0 {
+        i = i - 1
+        val c = path.ptr[i]
+        if c == '/' as u8 || c == '\\' as u8 {
+            if i == 0 {
+                return text.slice(path, 0, 1)
+            }
+            return text.slice(path, 0, i)
+        }
+    }
+    return ""
+}
+
+/**
+ * Host key for obj/<target>/ folders in a .jogz (Packages.md example:
+ * windows-x64). Seed and v2 native builds are x86_64 here.
+ */
+fn object_target_key(): str with (a: mem.Allocator) {
+    var b = strbuilder.empty()
+    b.append(host.os_name())
+    b.append("-x64")
+    val out = fs.copy_str(b.str())
+    b.free()
+    return out
+}
+
+private fn is_object_file(name: str): bool {
+    return name.ends_with(".o") || name.ends_with(".a") || name.ends_with(".obj") || name.ends_with(".lib")
+}
+
+private fn push_objects_from_dir(flags: *list.List<str>, dir: str): bool with (a: mem.Allocator) {
+    var (names, ok) = fs.list(dir)
+    if !ok {
+        return true
+    }
+    var i: usize = 0
+    var failed = false
+    for i < names.len {
+        if failed {
+            break
+        }
+        val name = names.get(i)
+        if name.starts_with(".") {
+            i = i + 1
+            continue
+        }
+        val child = fs.join(dir, name)
+        var (sub, is_dir) = fs.list(child)
+        if is_dir {
+            fs.free_names(&sub)
+            if !push_objects_from_dir(flags, child) {
+                failed = true
+            }
+            fs.free_str(child)
+        } else {
+            fs.free_names(&sub)
+            if is_object_file(name) {
+                flags.push("--object")
+                flags.push(child)
+            } else {
+                fs.free_str(child)
+            }
+        }
+        i = i + 1
+    }
+    fs.free_names(&names)
+    return !failed
+}
+
+/**
+ * --object pairs for precompiled archive objects that match the host
+ * target key (obj/<os>-x64/). Path dependencies may also ship obj/ next
+ * to jog.mod. Seed jog rejects --object; callers gate on a v2 compiler.
+ * @param g resolved graph (node.dir is the module src folder)
+ */
+fn object_flags(g: resolve.Graph, include_test: bool): list.List<str> with (a: mem.Allocator) {
+    var flags: list.List<str>
+    val key = object_target_key()
+    var i: usize = 0
+    for i < g.nodes.len {
+        val n = g.nodes.get(i)
+        if !include_test && n.is_test {
+            i = i + 1
+            continue
+        }
+        // n.dir is .../src for cache installs, or the module root for path deps.
+        val parent = parent_path(n.dir)
+        var obj_dir: str = ""
+        if parent.len > 0 {
+            val cand = fs.join(parent, "obj")
+            val keyed = fs.join(cand, key)
+            fs.free_str(cand)
+            if fs.exists(keyed) {
+                obj_dir = keyed
+            } else {
+                fs.free_str(keyed)
+            }
+        }
+        if obj_dir.len == 0 {
+            val local = fs.join(n.dir, "obj")
+            val keyed = fs.join(local, key)
+            fs.free_str(local)
+            if fs.exists(keyed) {
+                obj_dir = keyed
+            } else {
+                fs.free_str(keyed)
+            }
+        }
+        if obj_dir.len > 0 {
+            _ = push_objects_from_dir(&flags, obj_dir)
+            fs.free_str(obj_dir)
+        }
+        i = i + 1
+    }
+    fs.free_str(key)
+    return flags
+}
+
 fn libdir_flags(g: resolve.Graph, include_test: bool, cli_dirs: []str, build_target: str): list.List<str> with (a: mem.Allocator) {
     var flags: list.List<str>
     val host_os = host.os_name()

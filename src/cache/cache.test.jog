@@ -449,3 +449,67 @@ fn reject_bad_names() with (t: testing.Testing) {
     }
     ar.release()
 }
+
+@test
+fn install_unpacks_obj_tree() with (t: testing.Testing) {
+    var ar = arena.init(0)
+    with (&ar) {
+        var (files, sum, ok) = load_lib()
+        t.expect(ok)
+        val man = manifest_text(sum)
+        // Insert a target line before hash for the archive manifest.
+        var b = strbuilder.empty()
+        b.append("archive 1\nmodule lib\nversion 0.2.0\nkind library\njog 0.0.1\nexport shapes\ntarget linux-x64\nhash ")
+        b.append(sum)
+        b.append("\n")
+        val man2 = fs.copy_str(b.str())
+        b.free()
+        fs.free_str(man)
+        var ents: list.List<zip.Entry>
+        var first: zip.Entry
+        first.name = "manifest"
+        first.data = as_bytes(man2)
+        ents.push(first)
+        var i: usize = 0
+        for i < files.len {
+            var nb = strbuilder.empty()
+            nb.append("src/")
+            nb.append(files.get(i).name)
+            val ename = fs.copy_str(nb.str())
+            nb.free()
+            var e: zip.Entry
+            e.name = ename
+            e.data = files.get(i).data
+            ents.push(e)
+            i = i + 1
+        }
+        var obj_e: zip.Entry
+        obj_e.name = "obj/linux-x64/pre.o"
+        obj_e.data = as_bytes("obj-bytes")
+        ents.push(obj_e)
+        val arc = zip.write(ents.slice_view())
+        val root = repo_root()
+        val cache = fs.join(root, "out/test-cache/obj")
+        val jogz = fs.join(root, "out/test-cache/obj-lib.jogz")
+        test_mkdir(fs.join(root, "out/test-cache"))
+        write_zip(jogz, arc)
+        var (am, iok) = install(cache, jogz)
+        t.expect(iok == null)
+        t.expect(am.targets.len == 1)
+        if am.targets.len == 1 {
+            t.expectEq(am.targets.get(0), "linux-x64")
+        }
+        val obj_path = fs.join(cache, "mod/lib/0.2.0/obj/linux-x64/pre.o")
+        var (obj_bytes, oerr) = fs.read_all(obj_path)
+        t.expect(oerr == null)
+        val obj_text: str = obj_bytes
+        t.expectEq(obj_text, "obj-bytes")
+        ents.free()
+        fs.free_str(man2)
+        fs.free_str(root)
+        fs.free_str(cache)
+        fs.free_str(jogz)
+        fs.free_str(obj_path)
+    }
+    ar.release()
+}
