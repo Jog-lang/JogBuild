@@ -16,16 +16,16 @@ jobs:
         with:
           version: 0.14.1
 
-      # jog-build forwards to a v2 `jog` — build JogCompiler v2 as a sibling.
-      - name: Checkout JogCompiler v2
+      # jog-build forwards to a v2 `jog` — build JogCompiler v2 in the workspace.
+      - name: Checkout JogCompiler v2 (sibling build dep)
         uses: actions/checkout@v4
         with:
           repository: Jog-lang/JogCompiler
           ref: v2
-          path: ../JogCompiler
+          path: JogCompiler
 
       - name: Build JogCompiler v2 (bindgen off)
-        working-directory: ../JogCompiler
+        working-directory: JogCompiler
         run: zig build -Dbindgen=false
 
       - name: zig build
@@ -36,7 +36,7 @@ jobs:
 
       - name: Examples gate (hello build/run, coro_yield, coro_mod deps)
         env:
-          JOG: ${{ github.workspace }}/../JogCompiler/zig-out/bin/jog
+          JOG: ${{ github.workspace }}/JogCompiler/zig-out/bin/jog
         run: |
           ./zig-out/bin/jog-build build examples/hello.jog -o out/hello
           ./zig-out/bin/jog-build run examples/hello.jog -o out/hello
