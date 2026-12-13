@@ -9,6 +9,8 @@ jobs:
   build-test:
     name: zig build + jog-build gates
     runs-on: ubuntu-latest
+    env:
+      JOG: ${{ github.workspace }}/JogCompiler/zig-out/bin/jog
     steps:
       - uses: actions/checkout@v4
 
@@ -35,8 +37,6 @@ jobs:
         run: ./zig-out/bin/jog-build version
 
       - name: Examples gate (hello build/run, coro_yield, coro_mod deps)
-        env:
-          JOG: ${{ github.workspace }}/JogCompiler/zig-out/bin/jog
         run: |
           ./zig-out/bin/jog-build build examples/hello.jog -o out/hello
           ./zig-out/bin/jog-build run examples/hello.jog -o out/hello
