@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+
+jobs:
+  build-test:
+    name: zig build + jog-build gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      # jog-build forwards to a v2 `jog` — build JogCompiler v2 as a sibling.
+      - name: Checkout JogCompiler v2
+        uses: actions/checkout@v4
+        with:
+          repository: Jog-lang/JogCompiler
+          ref: v2
+          path: ../JogCompiler
+
+      - name: Build JogCompiler v2 (bindgen off)
+        working-directory: ../JogCompiler
+        run: zig build -Dbindgen=false
+
+      - name: zig build
+        run: zig build
+
+      - name: jog-build version
+        run: ./zig-out/bin/jog-build version
+
+      - name: Examples gate (hello build/run, coro_yield, coro_mod deps)
+        env:
+          JOG: ${{ github.workspace }}/../JogCompiler/zig-out/bin/jog
+        run: |
+          ./zig-out/bin/jog-build build examples/hello.jog -o out/hello
+          ./zig-out/bin/jog-build run examples/hello.jog -o out/hello
+          ./zig-out/bin/jog-build run examples/coro_yield.jog -o out/coro_yield
+          ./zig-out/bin/jog-build deps examples/coro_mod
+          ./zig-out/bin/jog-build run examples/coro_mod -o out/coro_mod

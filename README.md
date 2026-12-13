@@ -38,3 +38,7 @@ Concurrency examples need **no extra flags** — `jog build` always links `runti
 `path` may be a `.jog` file, a directory with `jog.mod`, or `jog.mod` itself. Directories without `jog.mod` fall back to `main.jog`.
 
 Cross-module `require` / `--module` still deferred. Design: JogDocs `design/v2/`. Browser+SDL: JogSDL `v2/examples/*-emscripten` + emsdk.
+
+## CI
+
+`.github/workflows/ci.yml` (GitHub Actions): `zig build`, then `jog-build` gates (hello build/run, `coro_yield`, `coro_mod` deps) against a sibling JogCompiler v2 build (`-Dbindgen=false`). Local gate: `JOG=<jog> ./zig-out/bin/jog-build run examples/hello.jog -o out/hello`.
